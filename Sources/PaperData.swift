@@ -335,17 +335,44 @@ enum MarkKind: String, Codable {
     }
 }
 
-struct MarkPlacement: Codable {
+enum MarkColor: String, CaseIterable, Codable, Identifiable, Sendable {
+    case yellow, green, blue, pink, purple, orange
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .yellow: "黄色"
+        case .green: "绿色"
+        case .blue: "蓝色"
+        case .pink: "粉色"
+        case .purple: "紫色"
+        case .orange: "橙色"
+        }
+    }
+}
+
+struct MarkPlacement: Codable, Equatable, Sendable {
     let page: Int
     let bounds: CGRect
 }
 
-struct PaperMark: Codable, Identifiable {
+struct PaperMark: Codable, Equatable, Identifiable {
     var id = UUID()
     let kind: MarkKind
     let placements: [MarkPlacement]
     let excerpt: String
     var note: String
+    var color: MarkColor?
+
+    var resolvedColor: MarkColor {
+        if let color { return color }
+        switch kind {
+        case .highlight: return .yellow
+        case .underline: return .blue
+        case .note: return .orange
+        }
+    }
 }
 
 struct SavedMarks: Codable {
@@ -353,9 +380,30 @@ struct SavedMarks: Codable {
     let marks: [PaperMark]
 }
 
+enum ExplanationContextOptions {
+    static let defaultHistoryRounds = 8
+    static let historyRoundsRange = 0...20
+
+    static func normalizedHistoryRounds(_ value: Int?) -> Int {
+        min(max(value ?? defaultHistoryRounds, historyRoundsRange.lowerBound), historyRoundsRange.upperBound)
+    }
+}
+
 struct ReaderPreferences: Codable {
     var mode: TranslationMode = .local
     var api = APIConfiguration()
+    var explanationAPI: APIConfiguration?
+    var explanationFolder: String?
+    var explanationHistoryRounds: Int?
+    var explanationCompactionEnabled: Bool?
+
+    var resolvedExplanationHistoryRounds: Int {
+        ExplanationContextOptions.normalizedHistoryRounds(explanationHistoryRounds)
+    }
+
+    var usesExplanationCompaction: Bool {
+        resolvedExplanationHistoryRounds > 0 && explanationCompactionEnabled == true
+    }
 }
 
 enum ReaderError: LocalizedError {

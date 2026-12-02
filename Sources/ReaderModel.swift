@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 enum ReaderPanel: String, CaseIterable, Identifiable {
     case translation = "翻译"
     case notes = "批注"
+    case explanation = "解释"
     var id: Self { self }
 }
 
@@ -47,11 +48,23 @@ final class ReaderModel: ObservableObject {
     @Published private(set) var library: [PaperEntry] = []
     @Published private(set) var current: OpenPaper?
     @Published private(set) var marks: [PaperMark] = []
+    @Published private var annotationUndo: [PaperAnnotationUndo] = []
     @Published private(set) var classifying: Set<UUID> = []
     @Published private(set) var pageNumber = 0
     @Published private(set) var zoomPercent = 100
     @Published private(set) var searchStatus = ""
-    @Published var panel = ReaderPanel.translation
+    @Published private(set) var hasPDFSelection = false
+    @Published var panel = ReaderPanel.translation {
+        didSet {
+            guard panel != oldValue else { return }
+            if panel == .explanation {
+                readerTranslation.resetSelection()
+                captureExplanationQuote(pdfView?.currentSelection)
+            } else if oldValue == .explanation, panel == .translation {
+                _ = readerTranslation.changeSelection(pdfView?.currentSelection)
+            }
+        }
+    }
     @Published var showPanel = true
     @Published var pendingImport: PendingImport?
     @Published var missingPaper: MissingPaper?
@@ -61,6 +74,7 @@ final class ReaderModel: ObservableObject {
     let store: PaperStore
     let readerTranslation: PDFSelectionTranslator
     let writingTranslation: PDFSelectionTranslator
+    let explanation: ExplanationModel
     private let translationSettings: ReaderTranslationPreferences
     private let api: PaperAPI
     private var translationChanges: AnyCancellable?
@@ -79,6 +93,8 @@ final class ReaderModel: ObservableObject {
         translationSettings = settings
         readerTranslation = PDFSelectionTranslator(settings: settings, api: api)
         writingTranslation = PDFSelectionTranslator(settings: settings, api: api)
+        explanation = ExplanationModel(store: store, api: api,
+                                       historyDirectory: settings.value.explanationFolder.map { URL(fileURLWithPath: $0, isDirectory: true) })
         readingPositions = ReadingPositionTracker(store: store)
         translationChanges = readerTranslation.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
         do {
@@ -236,11 +252,14 @@ final class ReaderModel: ObservableObject {
             try persistLibrary(library.filter { $0.id != id })
             if let paper = current, paper.entryID == id {
                 _ = readingPositions.open(entryID: nil, document: paper.document)
-                current = OpenPaper(url: paper.url, title: paper.title, entryID: nil,
-                                    version: paper.version, document: paper.document)
+                let temporary = OpenPaper(url: paper.url, title: paper.title, entryID: nil,
+                                          version: paper.version, document: paper.document)
+                current = temporary
+                explanation.open(documentID: temporary.id, entryID: nil)
             }
             try store.removeReadingPosition(for: id)
             try store.removeMarks(for: id)
+            try explanation.removeHistory(for: id)
         } catch {
             showError(error, title: "移除记录时出错")
         }
@@ -378,6 +397,12 @@ final class ReaderModel: ObservableObject {
 
     func changeSelection(from view: PDFView) {
         guard let current, view.document === current.document else { return }
+        let selected = !(view.currentSelection?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasPDFSelection != selected { hasPDFSelection = selected }
+        if panel == .explanation {
+            captureExplanationQuote(view.currentSelection)
+            return
+        }
         if readerTranslation.changeSelection(view.currentSelection), !selectionText.isEmpty { panel = .translation }
     }
 
@@ -391,28 +416,187 @@ final class ReaderModel: ObservableObject {
         try readerTranslation.saveAPI(config, key: key)
     }
 
-    func markSelection(as kind: MarkKind) {
-        guard let paper = current, let selection = pdfView?.currentSelection, !selectionText.isEmpty else {
+    var isExplanationConfigured: Bool {
+        let config = preferences.explanationAPI ?? preferences.api
+        guard (try? config.checkedModel()) != nil,
+              let account = try? config.credentialAccount() else { return false }
+        return translationSettings.hasKey(for: account, explanation: preferences.explanationAPI != nil)
+    }
+
+    func saveExplanationSettings(config: APIConfiguration?, key: String, folder: URL?, historyRounds: Int,
+                                 compactHistory: Bool) throws {
+        guard !explanation.isSending && !explanation.isMakingAnnotation else {
+            throw ReaderError.message("当前正在生成回答或批注，请稍后再保存解释设置。")
+        }
+        if let config, config != preferences.explanationAPI || !key.isEmpty {
+            _ = try config.checkedModel()
+            let account = try config.credentialAccount()
+            let replacement = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            if replacement.isEmpty {
+                _ = try translationSettings.requiredKey(config, allowingInteraction: true, explanation: true)
+            } else {
+                guard replacement.rangeOfCharacter(from: .controlCharacters) == nil else {
+                    throw ReaderError.message("API 密钥应为一行。")
+                }
+                try translationSettings.saveKey(replacement, for: account, explanation: true)
+            }
+        }
+        var updated = preferences
+        updated.explanationAPI = config
+        updated.explanationFolder = folder?.standardizedFileURL.path
+        updated.explanationHistoryRounds = ExplanationContextOptions.normalizedHistoryRounds(historyRounds)
+        updated.explanationCompactionEnabled = compactHistory
+        try explanation.changeHistoryDirectory(to: folder) {
+            try translationSettings.save(updated)
+        }
+    }
+
+    func authorizeExplanationKey(for config: APIConfiguration?) throws {
+        _ = try translationSettings.requiredKey(config ?? preferences.api, allowingInteraction: true,
+                                                explanation: config != nil)
+    }
+
+    func testExplanationAPI(config: APIConfiguration?, key: String) async throws -> String {
+        let effective = config ?? preferences.api
+        let typedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = try typedKey.isEmpty
+            ? translationSettings.requiredKey(effective, allowingInteraction: true, explanation: config != nil)
+            : typedKey
+        guard secret.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw ReaderError.message("API 密钥应为一行。")
+        }
+        let question = ExplanationMessage(role: .question, text: "请用一句中文解释什么是摘要。")
+        return try await api.explain(conversation: [question], config: effective, key: secret, historyRounds: 0)
+    }
+
+    func sendExplanation(retry: Bool = false, withoutWebSearch: Bool = false) {
+        guard let paper = current else { return }
+        do {
+            let (config, key) = try explanationCredential()
+            let rounds = preferences.resolvedExplanationHistoryRounds
+            let compact = preferences.usesExplanationCompaction
+            let search: ExplanationModel.PaperSearch = { [weak self] question in
+                let quote = question.quote.flatMap { self?.canUseExplanationQuote($0) == true ? $0 : nil }
+                return try await ExplanationPaperSearch.relatedExcerpts(in: paper.document, question: question.text, quote: quote)
+            }
+            if retry {
+                explanation.retryLastQuestion(config: config, key: key, historyRounds: rounds,
+                                              compactHistory: compact, paperSearch: search, withoutWebSearch: withoutWebSearch)
+            } else {
+                explanation.send(config: config, key: key, historyRounds: rounds, compactHistory: compact,
+                                 paperSearch: explanation.includePaperContext ? search : nil,
+                                 webSearch: explanation.includeWebSearch)
+            }
+        } catch {
+            explanation.error = error.localizedDescription
+        }
+    }
+
+    func canUseExplanationQuote(_ quote: ExplanationQuote) -> Bool {
+        guard let paper = current, !quote.placements.isEmpty else { return false }
+        if let hash = quote.contentHash { return currentContentHash == hash }
+        return quote.fileVersion == paper.version
+    }
+
+    func goToExplanationQuote(_ quote: ExplanationQuote) {
+        guard canUseExplanationQuote(quote), let point = quote.placements.first,
+              let page = current?.document.page(at: point.page) else { return }
+        pdfView?.go(to: point.bounds, on: page)
+    }
+
+    @discardableResult
+    func addExplanationNote(_ text: String, on quote: ExplanationQuote, color: MarkColor = .yellow) -> Bool {
+        guard canUseExplanationQuote(quote) else {
+            explanation.error = "这条引用对应的 PDF 已更换。请在当前 PDF 上重新选中文字。"
+            return false
+        }
+        return addHighlightedNote(text, excerpt: String(quote.text.prefix(260)), placements: quote.placements, color: color)
+    }
+
+    func makeExplanationNote(for message: ExplanationMessage) {
+        guard let quote = message.quote, canUseExplanationQuote(quote) else { return }
+        do {
+            let (config, key) = try explanationCredential()
+            let paperID = current?.id
+            explanation.makeAnnotation(for: message, config: config, key: key) { [weak self] note in
+                guard let self, self.current?.id == paperID else { return }
+                _ = self.addExplanationNote(note, on: quote)
+            }
+        } catch {
+            explanation.error = error.localizedDescription
+        }
+    }
+
+    private func explanationCredential() throws -> (APIConfiguration, String) {
+        let config = preferences.explanationAPI ?? preferences.api
+        let key = try translationSettings.requiredKey(config, explanation: preferences.explanationAPI != nil)
+        return (config, key)
+    }
+
+    private var currentContentHash: Data? {
+        guard let id = current?.entryID else { return nil }
+        return library.first { $0.id == id }?.contentHash
+    }
+
+    private func captureExplanationQuote(_ selection: PDFSelection?) {
+        guard let current, let selection,
+              let selectedText = selection.string, !selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let text = PDFSelectionLayout(selection: selection).blocks.map { block in
+            switch block {
+            case .prose(let paragraph): paragraph
+            case .formula(let formula): formula.text
+            }
+        }.joined(separator: "\n\n")
+        guard text.count <= ExplanationModel.maximumQuoteLength else {
+            explanation.setQuote(nil)
+            explanation.error = "引用较长，请选取不超过 12,000 字的一段内容。"
+            return
+        }
+        let placements = currentMarkPlacements()
+        if !placements.isEmpty {
+            explanation.setQuote(ExplanationQuote(text: text, placements: placements, fileVersion: current.version,
+                                                  contentHash: currentContentHash))
+        }
+    }
+
+    var canUndoAnnotation: Bool { !annotationUndo.isEmpty }
+
+    func currentMarkPlacements() -> [MarkPlacement] {
+        guard let paper = current, let selection = pdfView?.currentSelection else { return [] }
+        return PaperAnnotationGeometry.placements(for: selection, in: paper.document)
+    }
+
+    func markSelection(as kind: MarkKind, color: MarkColor? = nil) {
+        guard let text = pdfView?.currentSelection?.string, !normalizeSelection(text).isEmpty else {
             showError(ReaderError.message("请先在 PDF 上选中文字。"))
             return
         }
-        let lines = selection.selectionsByLine()
-        let placements = lines.flatMap { line in
-            line.pages.compactMap { page -> MarkPlacement? in
-                let bounds = line.bounds(for: page)
-                guard !bounds.isEmpty, !bounds.isInfinite else { return nil }
-                return MarkPlacement(page: paper.document.index(for: page), bounds: bounds)
-            }
-        }
+        let placements = currentMarkPlacements()
         guard !placements.isEmpty else { showError(ReaderError.message("无法标记当前选区。")); return }
-        addMark(PaperMark(kind: kind, placements: placements, excerpt: String(selectionText.prefix(260)), note: ""))
-        pdfView?.clearSelection()
+        let mark = PaperMark(kind: kind, placements: placements, excerpt: String(normalizeSelection(text).prefix(260)), note: "", color: color)
+        if addMark(mark) {
+            pdfView?.clearSelection()
+        }
+    }
+
+    @discardableResult
+    func addHighlightedNote(_ text: String, excerpt: String, placements: [MarkPlacement], color: MarkColor = .yellow) -> Bool {
+        guard let paper = current else { return false }
+        let note = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !note.isEmpty else { return false }
+        let ranges = placements.filter { PaperAnnotationGeometry.isValid($0, in: paper.document) }
+        guard !ranges.isEmpty else {
+            showError(ReaderError.message("这条引用没有可高亮的 PDF 位置。"))
+            return false
+        }
+        return addMark(PaperMark(kind: .highlight, placements: ranges, excerpt: String(excerpt.prefix(260)), note: note, color: color))
     }
 
     func addNote(_ text: String) {
         guard let paper = current, let page = pdfView?.currentSelection?.pages.first ?? pdfView?.currentPage else { return }
         let region: CGRect
-        if let selection = pdfView?.currentSelection, !selectionText.isEmpty {
+        let excerpt = normalizeSelection(pdfView?.currentSelection?.string ?? "")
+        if let selection = pdfView?.currentSelection, !excerpt.isEmpty {
             let bounds = selection.bounds(for: page)
             region = CGRect(x: max(0, bounds.minX - 22), y: bounds.minY, width: 20, height: 20)
         } else {
@@ -423,7 +607,7 @@ final class ReaderModel: ObservableObject {
             region = CGRect(x: anchor.minX + 16, y: anchor.maxY - 38, width: 20, height: 20)
         }
         let placement = MarkPlacement(page: paper.document.index(for: page), bounds: region)
-        addMark(PaperMark(kind: .note, placements: [placement], excerpt: String(selectionText.prefix(260)), note: text))
+        guard addMark(PaperMark(kind: .note, placements: [placement], excerpt: String(excerpt.prefix(260)), note: text)) else { return }
         pdfView?.clearSelection()
         panel = .notes
         showPanel = true
@@ -432,23 +616,32 @@ final class ReaderModel: ObservableObject {
     func editNote(_ id: UUID, text: String) {
         var updated = marks
         guard let idx = updated.firstIndex(where: { $0.id == id }) else { return }
+        let previous = updated[idx]
+        guard previous.note != text else { return }
         updated[idx].note = text
-        do {
-            try persistMarks(updated)
-            annotationObjects[id]?.forEach { $0.1.contents = text }
-            pdfView?.needsDisplay = true
-        } catch {
-            showError(error, title: "无法保存笔记")
-        }
+        _ = applyMarkEdit(updated, undo: .replace(previous), failureTitle: "无法保存笔记")
+    }
+
+    func changeMarkColor(_ id: UUID, to color: MarkColor) {
+        var updated = marks
+        guard let idx = updated.firstIndex(where: { $0.id == id }) else { return }
+        let previous = updated[idx]
+        guard previous.resolvedColor != color else { return }
+        updated[idx].color = color
+        _ = applyMarkEdit(updated, undo: .replace(previous), failureTitle: "无法更改批注颜色")
     }
 
     func removeMark(_ id: UUID) {
-        do {
-            try persistMarks(marks.filter { $0.id != id })
-            annotationObjects.removeValue(forKey: id)?.forEach { $0.0.removeAnnotation($0.1) }
-            pdfView?.needsDisplay = true
-        } catch {
-            showError(error, title: "无法移除批注")
+        var updated = marks
+        guard let idx = updated.firstIndex(where: { $0.id == id }) else { return }
+        let previous = updated.remove(at: idx)
+        _ = applyMarkEdit(updated, undo: .restore(previous, index: idx), failureTitle: "无法删除批注")
+    }
+
+    func undoAnnotation() {
+        guard let action = annotationUndo.last else { return }
+        if applyMarkEdit(action.applied(to: marks), failureTitle: "无法撤销批注") {
+            annotationUndo.removeLast()
         }
     }
 
@@ -461,40 +654,37 @@ final class ReaderModel: ObservableObject {
         notice = ReaderNotice(title: title, message: error.localizedDescription)
     }
 
-    private func addMark(_ mark: PaperMark) {
-        guard let paper = current else { return }
+    private func addMark(_ mark: PaperMark) -> Bool {
+        applyMarkEdit(marks + [mark], undo: .remove(mark.id), failureTitle: "无法保存批注")
+    }
+
+    private func applyMarkEdit(_ updated: [PaperMark], undo: PaperAnnotationUndo? = nil, failureTitle: String) -> Bool {
+        guard let paper = current else { return false }
+        let previous = marks
         do {
-            try persistMarks(marks + [mark])
-            draw(mark, on: paper.document)
+            try persistMarks(updated)
+            let previousByID = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let updatedByID = Dictionary(updated.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            for mark in previous where updatedByID[mark.id] != mark {
+                annotationObjects.removeValue(forKey: mark.id)?.forEach { $0.0.removeAnnotation($0.1) }
+            }
+            for mark in updated where previousByID[mark.id] != mark {
+                draw(mark, on: paper.document)
+            }
             pdfView?.needsDisplay = true
+            if let undo {
+                annotationUndo.append(undo)
+                if annotationUndo.count > 40 { annotationUndo.removeFirst() }
+            }
+            return true
         } catch {
-            showError(error, title: "无法保存批注")
+            showError(error, title: failureTitle)
+            return false
         }
     }
 
     private func draw(_ mark: PaperMark, on document: PDFDocument) {
-        annotationObjects[mark.id] = mark.placements.compactMap { placement in
-            guard placement.page >= 0, placement.page < document.pageCount,
-                  let page = document.page(at: placement.page), !placement.bounds.isEmpty else { return nil }
-            let type: PDFAnnotationSubtype
-            switch mark.kind {
-            case .highlight: type = .highlight
-            case .underline: type = .underline
-            case .note: type = .text
-            }
-            let annotation = PDFAnnotation(bounds: placement.bounds, forType: type, withProperties: nil)
-            annotation.userName = "纸间"
-            switch mark.kind {
-            case .highlight: annotation.color = NSColor.systemYellow.withAlphaComponent(0.5)
-            case .underline: annotation.color = NSColor.systemBlue
-            case .note:
-                annotation.color = NSColor.systemOrange
-                annotation.iconType = .note
-                annotation.contents = mark.note
-            }
-            page.addAnnotation(annotation)
-            return (page, annotation)
-        }
+        annotationObjects[mark.id] = PaperAnnotationGeometry.makeAnnotations(for: mark, in: document)
     }
 
     private func persistLibrary(_ entries: [PaperEntry]) throws {
@@ -584,10 +774,13 @@ final class ReaderModel: ObservableObject {
     private func open(_ paper: OpenPaper) {
         let position = readingPositions.open(entryID: paper.entryID, document: paper.document)
         readerTranslation.resetSelection()
+        hasPDFSelection = false
+        explanation.open(documentID: paper.id, entryID: paper.entryID)
         searchMatches = []
         searchStatus = ""
         pageNumber = position.map { max(0, min($0.pageIndex, paper.document.pageCount - 1)) + 1 } ?? 1
         annotationObjects = [:]
+        annotationUndo = []
         marks = []
         current = paper
         if let id = paper.entryID {
@@ -626,8 +819,9 @@ final class ReaderModel: ObservableObject {
 @MainActor
 fileprivate final class ReaderTranslationPreferences {
     @Published private(set) var value: ReaderPreferences
-    let credentials: PaperCredentials
+    private let credentials: PaperCredentials
     private let store: PaperStore
+    private var sessionKeys: [String: String] = [:]
 
     init(_ value: ReaderPreferences, store: PaperStore, credentials: PaperCredentials) {
         self.value = value
@@ -640,13 +834,30 @@ fileprivate final class ReaderTranslationPreferences {
         value = preferences
     }
 
-    func requiredKey(_ config: APIConfiguration, allowingInteraction: Bool = false) throws -> String {
+    func requiredKey(_ config: APIConfiguration, allowingInteraction: Bool = false, explanation: Bool = false) throws -> String {
         _ = try config.checkedModel()
-        guard let key = try credentials.key(for: config.credentialAccount(), allowingInteraction: allowingInteraction),
-              !key.isEmpty else {
+        let account = keychainAccount(try config.credentialAccount(), explanation: explanation)
+        if let key = sessionKeys[account] { return key }
+        guard let key = try credentials.key(for: account, allowingInteraction: allowingInteraction), !key.isEmpty else {
             throw ReaderError.message("请先配置 API 地址、模型和密钥。")
         }
+        sessionKeys[account] = key
         return key
+    }
+
+    func hasKey(for endpoint: String, explanation: Bool = false) -> Bool {
+        let account = keychainAccount(endpoint, explanation: explanation)
+        return sessionKeys[account] != nil || (try? credentials.hasKey(for: account)) == true
+    }
+
+    func saveKey(_ key: String, for endpoint: String, explanation: Bool = false) throws {
+        let account = keychainAccount(endpoint, explanation: explanation)
+        try credentials.set(key, for: account)
+        sessionKeys[account] = key
+    }
+
+    private func keychainAccount(_ endpoint: String, explanation: Bool) -> String {
+        explanation ? "explanation:\(endpoint)" : endpoint
     }
 }
 
@@ -677,7 +888,7 @@ final class PDFSelectionTranslator: ObservableObject {
         preferences = settings.value
         preferenceChanges = settings.$value.dropFirst().sink { [weak self] updated in
             guard let self else { return }
-            let engineChanged = self.preferences.mode != updated.mode || updated.mode == .api
+            let engineChanged = self.preferences.mode != updated.mode || self.preferences.api != updated.api
             self.preferences = updated
             if engineChanged {
                 self.cancelTranslation()
@@ -700,7 +911,7 @@ final class PDFSelectionTranslator: ObservableObject {
     var isAPIConfigured: Bool {
         guard let account = try? preferences.api.credentialAccount(),
               (try? preferences.api.checkedModel()) != nil else { return false }
-        return (try? settings.credentials.hasKey(for: account)) == true
+        return settings.hasKey(for: account)
     }
 
     @discardableResult
@@ -790,7 +1001,7 @@ final class PDFSelectionTranslator: ObservableObject {
         }
     }
 
-    private func scheduleTranslation(debounce: Bool, authorizedCredential: (account: String, key: String)? = nil) {
+    private func scheduleTranslation(debounce: Bool) {
         cancelTranslation()
         translationBlocks = []
         translationError = nil
@@ -818,12 +1029,7 @@ final class PDFSelectionTranslator: ObservableObject {
                 } else {
                     guard sourceLength <= 14_000 else { throw ReaderError.message("选区较长，请分段翻译。") }
                     let config = preferences.api
-                    let key: String
-                    if let authorizedCredential, try config.credentialAccount() == authorizedCredential.account {
-                        key = authorizedCredential.key
-                    } else {
-                        key = try settings.requiredKey(config)
-                    }
+                    let key = try settings.requiredKey(config)
                     let output = try await translateProse(in: job) {
                         try await api.translateParagraphs($0, config: config, key: key)
                     }
@@ -909,29 +1115,27 @@ final class PDFSelectionTranslator: ObservableObject {
         _ = try config.checkedModel()
         let account = try config.credentialAccount()
         let replacement = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        let authorizedKey: String
         if !replacement.isEmpty {
             guard replacement.rangeOfCharacter(from: .controlCharacters) == nil else {
                 throw ReaderError.message("API 密钥应为一行。")
             }
-            try settings.credentials.set(replacement, for: account)
-            authorizedKey = replacement
+            try settings.saveKey(replacement, for: account)
         } else {
-            authorizedKey = try settings.requiredKey(config, allowingInteraction: true)
+            _ = try settings.requiredKey(config, allowingInteraction: true)
         }
         var updated = preferences
         updated.api = config
         try settings.save(updated)
         if preferences.mode == .api {
-            scheduleTranslation(debounce: false, authorizedCredential: (account, authorizedKey))
+            retranslate()
         }
     }
 
     func authorizeSavedAPIKey(_ config: APIConfiguration) throws {
         let account = try config.credentialAccount()
-        let key = try settings.requiredKey(config, allowingInteraction: true)
+        _ = try settings.requiredKey(config, allowingInteraction: true)
         if preferences.mode == .api, (try? preferences.api.credentialAccount()) == account {
-            scheduleTranslation(debounce: false, authorizedCredential: (account, key))
+            retranslate()
         }
     }
 

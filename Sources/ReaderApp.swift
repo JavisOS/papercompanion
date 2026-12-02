@@ -115,6 +115,7 @@ private let secondarySurface = Color(nsColor: .controlBackgroundColor)
 private struct ReaderRoot: View {
     @EnvironmentObject private var model: ReaderModel
     @ViewState private var settingsVisible = false
+    @ViewState private var explanationSettingsVisible = false
     @ViewState private var sidebarVisibility = NavigationSplitViewVisibility.all
     @ViewState private var editTopic: PaperEntry?
     @ViewState private var removeEntry: PaperEntry?
@@ -125,7 +126,8 @@ private struct ReaderRoot: View {
             LibrarySidebar(editTopic: { editTopic = $0 }, removeEntry: { removeEntry = $0 })
                 .navigationSplitViewColumnWidth(min: 190, ideal: 235, max: 340)
         } detail: {
-            ReaderWorkspace(openSettings: { settingsVisible = true }, openWriting: openWriting)
+            ReaderWorkspace(openSettings: { settingsVisible = true },
+                            openExplanationSettings: { explanationSettingsVisible = true }, openWriting: openWriting)
         }
         .navigationTitle("纸间")
         .tint(accent)
@@ -148,7 +150,8 @@ private struct ReaderRoot: View {
                 }
                 .help(model.showPanel ? "隐藏右侧面板" : "显示右侧面板")
                 Button {
-                    settingsVisible = true
+                    if model.panel == .explanation { explanationSettingsVisible = true }
+                    else { settingsVisible = true }
                 } label: {
                     Label("API 设置", systemImage: "gearshape")
                 }
@@ -159,6 +162,7 @@ private struct ReaderRoot: View {
             ImportSheet(request: request, openWriting: openWriting).environmentObject(model)
         }
         .sheet(isPresented: $settingsVisible) { APISettings(model: model.readerTranslation) }
+        .sheet(isPresented: $explanationSettingsVisible) { ExplanationSettings(model: model) }
         .sheet(item: $editTopic) { entry in
             TopicSheet(entry: entry).environmentObject(model)
         }
@@ -193,7 +197,7 @@ private struct ReaderRoot: View {
             Button("移除记录", role: .destructive) { model.removeEntry(entry.id) }
             Button("取消", role: .cancel) {}
         } message: { entry in
-            Text("会移除《\(entry.title)》的本地记录、阅读进度和已保存批注。原 PDF 留在磁盘上。")
+            Text("会移除《\(entry.title)》的本地记录、阅读进度、批注和解释对话。原 PDF 留在磁盘上。")
         }
         .translationTask(model.readerTranslation.localConfiguration) { session in
             await model.readerTranslation.runLocal(session)
@@ -310,6 +314,7 @@ private struct ReaderWorkspace: View {
     @ViewState private var target = false
     @ViewState private var panelFraction: CGFloat = 0.36
     let openSettings: () -> Void
+    let openExplanationSettings: () -> Void
     let openWriting: (URL?) -> Void
 
     var body: some View {
@@ -322,9 +327,7 @@ private struct ReaderWorkspace: View {
                 ReaderSplit(visible: model.showPanel, panelFraction: $panelFraction) {
                     PDFCanvas()
                 } side: {
-                    SidePanel(openSettings: openSettings, editNote: { mark in
-                        noteDraft = NoteDraft(markID: mark.id, text: mark.note)
-                    })
+                    sidePanel
                 }
             } else {
                 ReaderSplit(visible: model.showPanel, panelFraction: $panelFraction) {
@@ -352,7 +355,7 @@ private struct ReaderWorkspace: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(target ? accent.opacity(0.09) : Color(nsColor: .underPageBackgroundColor))
                 } side: {
-                    SidePanel(openSettings: openSettings, editNote: { _ in })
+                    sidePanel
                 }
             }
         }
@@ -365,11 +368,19 @@ private struct ReaderWorkspace: View {
             return true
         }
         .sheet(item: $noteDraft) { value in
-            NoteEditor(draft: value) { text in
+            NoteEditor(draft: value) { text, color in
                 if let id = value.markID { model.editNote(id, text: text) }
+                else if let quote = value.quote { model.addExplanationNote(text, on: quote, color: color) }
                 else { model.addNote(text) }
             }
         }
+        .onChange(of: model.current?.id) { _, _ in noteDraft = nil }
+    }
+
+    private var sidePanel: some View {
+        SidePanel(openSettings: openSettings, openExplanationSettings: openExplanationSettings,
+                  editNote: { mark in noteDraft = NoteDraft(markID: mark.id, text: mark.note) },
+                  insertNote: { quote in noteDraft = NoteDraft(quote: quote) })
     }
 
     private func paperHeader(_ paper: OpenPaper) -> some View {
@@ -584,11 +595,25 @@ private struct ReaderControls: View {
 
     private var annotationControls: some View {
         HStack(spacing: 6) {
-            control("高亮选区", symbol: "highlighter") { model.markSelection(as: .highlight) }
-                .disabled(model.selectionText.isEmpty)
+            Menu {
+                ForEach(MarkColor.allCases) { color in
+                    Button { model.markSelection(as: .highlight, color: color) } label: {
+                        Label(color.title, systemImage: "circle.fill")
+                            .foregroundStyle(Color(nsColor: color.nsColor))
+                    }
+                }
+            } label: {
+                Image(systemName: "highlighter")
+            }
+            .fixedSize()
+            .disabled(!model.hasPDFSelection)
+            .help("高亮选区，选择颜色")
+            .accessibilityLabel("高亮选区")
             control("给选区加下划线", symbol: "underline") { model.markSelection(as: .underline) }
-                .disabled(model.selectionText.isEmpty)
+                .disabled(!model.hasPDFSelection)
             control("添加笔记", symbol: "note.text.badge.plus", action: addNote)
+            control("撤销上次批注操作", symbol: "arrow.uturn.backward", action: model.undoAnnotation)
+                .disabled(!model.canUndoAnnotation)
         }
         .fixedSize(horizontal: true, vertical: false)
     }
@@ -620,7 +645,9 @@ private struct ReaderControls: View {
 private struct SidePanel: View {
     @EnvironmentObject private var model: ReaderModel
     let openSettings: () -> Void
+    let openExplanationSettings: () -> Void
     let editNote: (PaperMark) -> Void
+    let insertNote: (ExplanationQuote) -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -632,15 +659,19 @@ private struct SidePanel: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(maxWidth: 190)
+                .frame(maxWidth: 255)
                 Spacer()
             }
             .padding(12)
             Divider()
-            if model.panel == .translation {
+            switch model.panel {
+            case .translation:
                 TranslationPane(model: model.readerTranslation, openSettings: openSettings)
-            } else {
+            case .notes:
                 NotesPane(editNote: editNote)
+            case .explanation:
+                ExplanationPane(model: model, chat: model.explanation, openSettings: openExplanationSettings,
+                                insertNote: insertNote)
             }
         }
         .background(.windowBackground)
@@ -766,9 +797,15 @@ private struct SelectionBlocksView: View {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
                 case .prose(let text):
-                    styledProse(text)
-                        .lineSpacing(lineSpacing)
+                    if let item = PDFSelectionLayout.listItem(in: text) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(verbatim: item.marker).font(.system(size: fontSize))
+                            styledProse(item.body).lineSpacing(lineSpacing)
+                        }
                         .textSelection(.enabled)
+                    } else {
+                        styledProse(text).lineSpacing(lineSpacing).textSelection(.enabled)
+                    }
                 case .formula(let formula):
                     DisplayEquationView(formula: formula)
                 }
@@ -971,35 +1008,38 @@ private struct NotesPane: View {
     let editNote: (PaperMark) -> Void
 
     var body: some View {
-        if model.marks.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                Image(systemName: "note.text")
-                    .font(.system(size: 28, weight: .light))
-                    .foregroundStyle(accent)
-                    .accessibilityHidden(true)
-                Text("暂无批注").font(.system(size: 19, weight: .semibold))
-                Text("在 PDF 里选中文字，再用上方工具高亮或加下划线，也可以直接添加笔记。")
-                    .foregroundStyle(.secondary)
+        VStack(spacing: 0) {
+            HStack {
+                Spacer()
+                Button("撤销上次批注操作", systemImage: "arrow.uturn.backward", action: model.undoAnnotation)
+                    .disabled(!model.canUndoAnnotation)
+                    .controlSize(.small)
             }
-            .padding(20)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        } else {
-            ScrollView {
-                VStack(spacing: 8) {
-                    ForEach(model.marks.reversed()) { mark in
-                        markRow(mark)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            Divider()
+            if model.marks.isEmpty {
+                ContentUnavailableView("暂无批注", systemImage: "note.text",
+                                       description: Text("在 PDF 中选中文字，再用上方工具高亮、加下划线或添加笔记。"))
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(model.marks.reversed()) { mark in
+                            markRow(mark)
+                        }
                     }
+                    .padding(12)
                 }
-                .padding(12)
-            }
-            .alert("移除这条批注？", isPresented: Binding(
-                get: { pendingRemoval != nil },
-                set: { if !$0 { pendingRemoval = nil } }
-            ), presenting: pendingRemoval) { mark in
-                Button("移除", role: .destructive) { model.removeMark(mark.id) }
-                Button("取消", role: .cancel) {}
             }
         }
+        .alert("移除这条批注？", isPresented: Binding(
+            get: { pendingRemoval != nil },
+            set: { if !$0 { pendingRemoval = nil } }
+        ), presenting: pendingRemoval) { mark in
+            Button("移除", role: .destructive) { model.removeMark(mark.id) }
+            Button("取消", role: .cancel) {}
+        }
+        .onChange(of: model.current?.id) { _, _ in pendingRemoval = nil }
     }
 
     private func markRow(_ mark: PaperMark) -> some View {
@@ -1007,11 +1047,27 @@ private struct NotesPane: View {
             HStack {
                 Label(mark.kind.title, systemImage: mark.kind.icon)
                     .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: mark.resolvedColor.nsColor))
                 Spacer()
                 if let page = mark.placements.first?.page {
                     Button("第 \(page + 1) 页") { model.goToMark(mark) }
                         .buttonStyle(.borderless)
                 }
+                Menu {
+                    ForEach(MarkColor.allCases) { color in
+                        Button { model.changeMarkColor(mark.id, to: color) } label: {
+                            Label(color.title, systemImage: mark.resolvedColor == color ? "checkmark" : "circle")
+                        }
+                    }
+                } label: { Image(systemName: "paintpalette") }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("更改批注颜色")
+                .accessibilityLabel("更改批注颜色")
+                Button { pendingRemoval = mark } label: { Image(systemName: "trash") }
+                    .buttonStyle(.borderless)
+                    .help("移除批注")
+                    .accessibilityLabel("移除批注")
             }
             if !mark.note.isEmpty { Text(mark.note).textSelection(.enabled) }
             if !mark.excerpt.isEmpty {
@@ -1024,7 +1080,7 @@ private struct NotesPane: View {
         .background(secondarySurface, in: RoundedRectangle(cornerRadius: 8))
         .contextMenu {
             Button("跳到位置") { model.goToMark(mark) }
-            if mark.kind == .note { Button("编辑笔记…") { editNote(mark) } }
+            if mark.kind == .note || !mark.note.isEmpty { Button("编辑笔记…") { editNote(mark) } }
             Divider()
             Button("移除批注…", role: .destructive) { pendingRemoval = mark }
         }
@@ -1129,16 +1185,18 @@ private struct NoteDraft: Identifiable {
     let id = UUID()
     var markID: UUID?
     var text = ""
+    var quote: ExplanationQuote?
 }
 
 private struct NoteEditor: View {
     @Environment(\.dismiss) private var dismiss
     @FocusState private var isEditing: Bool
     @ViewState private var value: String
+    @ViewState private var color: MarkColor = .yellow
     let draft: NoteDraft
-    let save: (String) -> Void
+    let save: (String, MarkColor) -> Void
 
-    init(draft: NoteDraft, save: @escaping (String) -> Void) {
+    init(draft: NoteDraft, save: @escaping (String, MarkColor) -> Void) {
         self.draft = draft
         _value = ViewState(initialValue: draft.text)
         self.save = save
@@ -1147,6 +1205,16 @@ private struct NoteEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             Text(draft.markID == nil ? "添加笔记" : "编辑笔记").font(.title2.weight(.semibold))
+            if let quote = draft.quote {
+                Text(verbatim: quote.text)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                Picker("高亮颜色", selection: $color) {
+                    ForEach(MarkColor.allCases) { swatch in
+                        Label(swatch.title, systemImage: "circle.fill")
+                            .foregroundStyle(Color(nsColor: swatch.nsColor)).tag(swatch)
+                    }
+                }
+            }
             TextEditor(text: $value)
                 .font(.body)
                 .frame(minHeight: 125)
@@ -1158,7 +1226,7 @@ private struct NoteEditor: View {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("保存笔记") {
-                    save(value.trimmingCharacters(in: .whitespacesAndNewlines))
+                    save(value.trimmingCharacters(in: .whitespacesAndNewlines), color)
                     dismiss()
                 }
                 .disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -1184,34 +1252,11 @@ struct APISettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             Text("API 设置").font(.title2.weight(.semibold))
-            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 11) {
-                GridRow {
-                    Text("接口类型").foregroundStyle(.secondary)
-                    Picker("接口类型", selection: $config.provider) {
-                        ForEach(APIProvider.allCases) { provider in
-                            Text(provider.title).tag(provider)
-                        }
-                    }
-                    .labelsHidden()
-                }
-                if config.provider.isRelay {
-                    GridRow {
-                        Text("中转地址").foregroundStyle(.secondary)
-                        TextField("https://api.example.com/v1", text: $config.baseURL)
-                    }
-                }
-                GridRow {
-                    Text("模型 ID").foregroundStyle(.secondary)
-                    TextField("服务商提供的模型 ID", text: $config.model)
-                }
-                GridRow {
-                    Text("API 密钥").foregroundStyle(.secondary)
-                    SecureField("输入密钥，已有密钥可留空", text: $key)
-                }
-            }
-            .textFieldStyle(.roundedBorder)
+            APICredentialFields(config: $config, key: $key)
 
-            Text("密钥保存在 macOS 钥匙串，更新后可以继续使用。若 macOS 要求重新授权，可点「授权已保存的密钥」。API 翻译发送选区，自动分类发送标题和开头的文字片段。")
+            Text("密钥保存在 macOS 钥匙串，退出后仍会保留。需要授权时，点「授权已保存的密钥」。在系统提示中选择「始终允许」，同一版本下次打开时可以继续使用。")
+                .font(.system(size: 12)).foregroundStyle(.secondary)
+            Text("API 翻译发送选区，自动分类发送标题和开头的文字片段。")
                 .font(.system(size: 12)).foregroundStyle(.secondary)
             if !result.isEmpty {
                 Text(result).font(.system(size: 12))
@@ -1246,7 +1291,7 @@ struct APISettings: View {
     private func authorizeSavedKey() {
         do {
             try model.authorizeSavedAPIKey(config)
-            result = "已读取钥匙串中的密钥。"
+            result = "已授权，可以继续使用已保存的密钥。"
             isError = false
         } catch {
             result = error.localizedDescription

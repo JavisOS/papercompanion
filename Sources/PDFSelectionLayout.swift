@@ -16,6 +16,15 @@ struct PDFSelectionLayout {
         let bounds: CGRect
     }
 
+    static func listItem(in text: String) -> (marker: String, body: String)? {
+        let range = NSRange(text.startIndex..., in: text)
+        guard let match = listMarker.firstMatch(in: text, range: range),
+              let markerRange = Range(match.range(at: 1), in: text),
+              let prefix = Range(match.range, in: text) else { return nil }
+        let body = text[prefix.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        return (String(text[markerRange]), body)
+    }
+
     init(selection: PDFSelection) {
         let lines = selection.selectionsByLine().compactMap(Line.init(selection:))
         if lines.isEmpty {
@@ -45,6 +54,7 @@ struct PDFSelectionLayout {
         let hasProse: Bool
         let hasOperator: Bool
         let hasEquationNumber: Bool
+        let listItem: (marker: String, body: String)?
 
         init?(selection: PDFSelection) {
             guard let page = selection.pages.first,
@@ -56,6 +66,7 @@ struct PDFSelectionLayout {
             self.text = text
             self.page = page
             self.bounds = bounds
+            listItem = PDFSelectionLayout.listItem(in: text)
             let source = NSRange(text.startIndex..., in: text)
             let words = PDFSelectionLayout.words.matches(in: text, range: source)
             hasProse = words.count >= 2 || words.contains { $0.range.length >= 5 }
@@ -72,6 +83,9 @@ struct PDFSelectionLayout {
     }
 
     private static let words = try! NSRegularExpression(pattern: #"[A-Za-z]{2,}"#)
+    private static let listMarker = try! NSRegularExpression(
+        pattern: #"^([•◦▪▫‣∙●○⁃]|(?:[-–—]|\d{1,3}[.．、)]|[A-Za-z]\)|\([A-Za-z0-9]{1,3}\)|（[A-Za-z0-9]{1,3}）)(?=\h|$))\h*"#
+    )
     private static let connectives: Set<String> = ["the", "and", "for", "with", "from", "of", "to", "in", "as", "it", "but", "or", "by"]
     private static let operators = try! NSRegularExpression(
         pattern: #"[=≔≤≥≈≡≠→↔∑∏∫√±×÷∈⊂∥]|(?<![\p{L}\p{N}_])[\p{L}\p{N}]\s*[+\-−/]\s*[\p{L}\p{N}](?![\p{L}\p{N}_])|\)\s*/\s*\("#
@@ -120,7 +134,10 @@ struct PDFSelectionLayout {
                   pitch >= height * 0.7, pitch <= height * 2.5 else { return nil }
             return pitch
         }
-        let paragraphGap = max(height * 1.7, (median(pitches) ?? height) * 1.4)
+        let shortPitches = pitches.sorted().prefix(max(1, (pitches.count + 1) / 2))
+        let typicalPitch = median(Array(shortPitches)) ?? height
+        let pitchCeiling = height * (pitches.count > 2 ? 1.7 : 1.28)
+        let paragraphGap = max(height * 1.5, min(typicalPitch, pitchCeiling) * 1.35)
         let math = formulaIndices(in: lines, height: height)
 
         var proseLines: [String] = []
@@ -203,12 +220,19 @@ struct PDFSelectionLayout {
     }
 
     private static func startsParagraph(_ line: Line, after previous: Line, height: CGFloat, gap: CGFloat) -> Bool {
+        if line.listItem != nil { return true }
         let verticalStep = previous.bounds.midY - line.bounds.midY
-        let startsAnotherColumn = verticalStep < -height * 0.6
-            || (abs(verticalStep) < height * 0.6 && line.bounds.minX > previous.bounds.maxX + height * 2)
+        if previous.listItem?.body.isEmpty == true, abs(verticalStep) < height * 0.6,
+           line.bounds.minX >= previous.bounds.minX {
+            return false
+        }
+        let horizontalGap = max(previous.bounds.minX - line.bounds.maxX, line.bounds.minX - previous.bounds.maxX)
         let indent = line.bounds.minX - previous.bounds.minX
+        let startsAnotherColumn = verticalStep < -height * 0.6
+            || (horizontalGap > height * 2 && (abs(verticalStep) < height * 0.6 || indent > height * 8))
         let endsSentence = previous.text.last.map { ".?!…”’".contains($0) } ?? false
-        return startsAnotherColumn || verticalStep > gap || (endsSentence && indent > height * 0.6 && indent < height * 2)
+        let indentedParagraph = previous.listItem == nil && endsSentence && indent > height * 0.6 && indent < height * 2
+        return startsAnotherColumn || verticalStep > gap || indentedParagraph
     }
 
     private static func median(_ values: [CGFloat]) -> CGFloat? {

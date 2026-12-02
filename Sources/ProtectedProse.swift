@@ -4,6 +4,7 @@ import Foundation
 struct ProtectedProse {
     let text: String
     private let source: String
+    private let listPrefix: String
     private let pieces: [Piece]
     private let formulas: [String]
     private let markerPattern: NSRegularExpression
@@ -43,11 +44,19 @@ struct ProtectedProse {
     }
 
     init(_ source: String) {
-        let original = source as NSString
+        let body: String
+        if let item = PDFSelectionLayout.listItem(in: source), !item.body.isEmpty {
+            listPrefix = item.marker + " "
+            body = item.body
+        } else {
+            listPrefix = ""
+            body = source
+        }
+        let original = body as NSString
         let range = NSRange(location: 0, length: original.length)
         var prefix = "ZJ"
         var markers = Self.markers(prefix: prefix)
-        while markers.firstMatch(in: source, range: range) != nil {
+        while markers.firstMatch(in: body, range: range) != nil {
             prefix += "X"
             markers = Self.markers(prefix: prefix)
         }
@@ -56,7 +65,7 @@ struct ProtectedProse {
         var literals: [String] = []
         var segments: [Piece] = []
         var cursor = 0
-        for match in Self.notationPattern.matches(in: source, range: range) {
+        for match in Self.notationPattern.matches(in: body, range: range) {
             let before = original.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
             if !before.isEmpty {
                 masked += before
@@ -82,7 +91,7 @@ struct ProtectedProse {
     }
 
     func restoringMath(in translation: String) -> String? {
-        guard !formulas.isEmpty else { return translation }
+        guard !formulas.isEmpty else { return displayParagraph(translation) }
         let result = NSMutableString(string: translation)
         let matches = markerPattern.matches(in: translation, range: NSRange(location: 0, length: result.length))
         guard matches.count == formulas.count else { return nil }
@@ -95,7 +104,7 @@ struct ProtectedProse {
             guard let index = Int(digits), formulas.indices.contains(index), used.insert(index).inserted else { return nil }
             result.replaceCharacters(in: match.range, with: formulas[index])
         }
-        return result as String
+        return displayParagraph(result as String)
     }
 
     var fallbackFragments: [String] {
@@ -108,14 +117,23 @@ struct ProtectedProse {
     func stitching(_ translatedFragments: [String]) -> String {
         guard translatedFragments.count == fallbackFragments.count else { return source }
         var translations = translatedFragments.makeIterator()
-        return pieces.map { piece in
+        return displayParagraph(pieces.map { piece in
             switch piece {
             case .prose(let text, let leading, let trailing):
                 return leading + (translations.next()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? text) + trailing
             case .literal(let literal):
                 return literal
             }
-        }.joined()
+        }.joined())
+    }
+
+    private func displayParagraph(_ body: String) -> String {
+        guard !listPrefix.isEmpty else { return body }
+        let body = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let item = PDFSelectionLayout.listItem(in: body), item.marker + " " == listPrefix {
+            return listPrefix + item.body
+        }
+        return listPrefix + body
     }
 
     private static func prosePiece(_ source: String) -> Piece {

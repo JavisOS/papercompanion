@@ -2,14 +2,14 @@
 
 <img src="Resources/Icon.png" width="128" height="128" alt="纸间应用图标">
 
-纸间是用于阅读英文论文和编辑 LaTeX 的 macOS 应用。在 PDF 里选中文字即可查看中文翻译。论文库保留分类、阅读进度和批注，写作工作区提供可编译的 PDF 预览和本地版本历史。
+纸间是用于阅读英文论文和编辑 LaTeX 的 macOS 应用。在 PDF 里选中文字即可查看中文翻译，或引用选段向 AI 提问。论文库保留分类、阅读进度和批注，写作工作区提供可编译的 PDF 预览和本地版本历史。
 
 ## 安装
 
 - 需要 macOS 15 或更新版本，支持 Apple 芯片和 Intel Mac。
-- 在本仓库的 **Releases** 下载 macOS ZIP，解压后把 `纸间.app` 拖到「应用程序」。从没有应用内更新的旧版本升级时，也使用这个方法。
-- 发布包使用临时签名（ad hoc），目前未通过 Apple 公证。若系统拦截，先核对下载来源和发布说明中的 SHA‑256，也可按下面的步骤在本机从源码构建。
-- 从 1.6.0 起，官方发布版会自动检查更新，也可以在「纸间」菜单中选择「检查更新…」。发现新版本后，点安装即可更新。菜单中的「自动检查更新」可以关闭后台检查。
+- 首次安装或从 1.6.0 之前的版本升级时，从 [Releases](https://github.com/JavisOS/papercompanion/releases/latest) 下载 macOS ZIP。解压后把 `纸间.app` 拖到「应用程序」。
+- 官方发布版从 1.6.0 起可以在「纸间」菜单中选择「检查更新…」，发现新版本后直接安装。菜单中的「自动检查更新」控制后台检查。
+- 发布包使用临时应用签名（ad hoc），尚未通过 Apple 公证。应用内更新由 Sparkle 单独验证更新清单和 ZIP 的签名。若系统拦截手动下载的应用，可核对下载来源和发布说明中的 SHA‑256，也可在本机从源码构建。
 
 ## 阅读论文
 
@@ -17,6 +17,13 @@
 - 导入时可仅本次阅读、存入论文库，或存入并通过 API 自动分类。
 - 使用高亮、下划线和笔记记录重点。可导出带批注的 PDF 副本。
 - 论文库会跟踪同一磁盘上移动或改名的文件。已校验的本地 APFS 文件若路径和状态都未变，会直接打开。需要核对候选 PDF 时使用 SHA‑256。如果找不到原件，可用「重新关联文件…」选取。
+
+## 解释与问答
+
+- 在右栏打开「解释」，可以引用 PDF 选段提问，并将回答插入批注。解释可沿用翻译 API，也可配置单独的服务。
+- 「查找论文上下文」在本机搜索当前 PDF 的相关段落，最多随问题发送 4 段，并在回答下方显示可跳转的页码。「联网搜索」按次启用，使用所配置接口和模型的网页搜索工具，返回的来源可以点击。
+- 论文库内的完整聊天记录保存在本机，目录可在解释设置中更改。默认随请求发送最近 8 轮问答，可调为 1–20 轮或「不带历史」。开启自动压缩后，每有 8 轮完整问答移出近期窗口，会额外调用一次 API 更新摘要。
+- 每条新回答显示接口返回的 token 用量。生成摘要的请求用量会单独显示。解释用到的选段、补充段落和所选历史会发送给你配置的 API。
 
 ## 编辑 LaTeX
 
@@ -46,6 +53,18 @@ bash build.sh
 
 构建脚本会下载固定版本的 Sparkle 并校验发行包的 SHA-256。离线构建时，可通过 `PAPERCOMPANION_SPARKLE_ARCHIVE` 指定本地的 `Sparkle-2.10.1.tar.xz`。
 
+解释功能的回归检查使用模拟 API。从仓库根目录运行以下命令即可检查请求、聊天记录、用量和联网开关。
+
+```bash
+test_directory=$(mktemp -d)
+xcrun swiftc -module-cache-path "$test_directory/module-cache" \
+  -o "$test_directory/check-explanation" scripts/check-explanation.swift \
+  Sources/PaperAPI.swift Sources/ExplanationWebAPI.swift \
+  Sources/ExplanationData.swift Sources/ExplanationModel.swift \
+  Sources/PaperData.swift Sources/ReadingPosition.swift && \
+  "$test_directory/check-explanation"
+```
+
 ## 发布更新
 
 应用内更新使用 Sparkle 验证签名后的更新清单和 ZIP。维护者负责在发布机的钥匙串保管 `io.yiban.papercompanion.updates` 账户下的 Sparkle Ed25519 私钥。仓库和发布包只包含公钥。
@@ -54,7 +73,7 @@ bash build.sh
 2. 将 [Sparkle 2.10.1](https://github.com/sparkle-project/Sparkle/releases/tag/2.10.1) 的完整发行包解压到本机，再运行下方命令。脚本会生成 `appcast.xml`，核对签名并输出 ZIP 的 SHA‑256。
 
    ```bash
-   scripts/prepare-update.sh ./Sparkle-2.10.1 ./PaperCompanion-1.6.0-macOS.zip ./release-artifacts
+   scripts/prepare-update.sh ./Sparkle-2.10.1 ./PaperCompanion-2.3.0-macOS.zip ./release-artifacts
    ```
 
 3. 创建相同版本标签的 GitHub Release 草稿，附上原 ZIP、`appcast.xml` 和含 SHA‑256 的发布说明。确认附件齐全后再正式发布为最新稳定版本。应用会从最新 Release 读取 `appcast.xml`。

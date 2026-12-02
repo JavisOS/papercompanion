@@ -12,13 +12,10 @@ feed_url="$repository/releases/latest/download/appcast.xml"
 tools="$1"
 if [[ -d "$tools/bin" ]]; then tools="$tools/bin"; fi
 generator="$tools/generate_appcast"
-key_tool="$tools/generate_keys"
 scripts="$(cd -- "$(dirname "$0")" && pwd -P)"
 archive="$2"
 archive_name="${archive##*/}"
-for tool in "$generator" "$key_tool"; do
-    [[ -x "$tool" ]] || { printf 'Missing Sparkle tool: %s\n' "$tool" >&2; exit 1; }
-done
+[[ -x "$generator" ]] || { printf 'Missing Sparkle tool: %s\n' "$generator" >&2; exit 1; }
 [[ -f "$archive" && "$archive_name" =~ ^PaperCompanion-[0-9]+\.[0-9]+\.[0-9]+-macOS\.zip$ ]] || {
     printf 'Expected a ZIP named PaperCompanion-VERSION-macOS.zip.\n' >&2
     exit 1
@@ -71,10 +68,6 @@ print(version, build, public_key, sep="\t")
 PY
 )"
 IFS=$'\t' read -r version build public_key <<< "$metadata"
-[[ "$("$key_tool" --account "$account" -p)" == "$public_key" ]] || {
-    printf 'The app public key does not match the release account in Keychain.\n' >&2
-    exit 1
-}
 
 asset_prefix="$repository/releases/download/v$version/"
 feed="$stage/appcast.xml"
