@@ -1,0 +1,724 @@
+import AppKit
+import PDFKit
+import SwiftUI
+import Translation
+import UniformTypeIdentifiers
+
+struct WritingWorkspaceView: View {
+    private enum Pane: Hashable {
+        case source, translation
+    }
+
+    @ObservedObject var model: WritingWorkspaceModel
+    @ObservedObject var translation: PDFSelectionTranslator
+    @ViewState private var pane = Pane.source
+    @ViewState private var expandedFolders: Set<URL> = []
+    @ViewState private var settingsVisible = false
+    @ViewState private var historyVisible = false
+    @ViewState private var showLog = false
+    @ViewState private var confirmReload = false
+    @ViewState private var cursor = SourceCursor(line: 1, column: 1)
+    @ViewState private var exportError: String?
+
+    var body: some View {
+        Group {
+            if model.projectFolder == nil, model.errorMessage == nil {
+                ContentUnavailableView {
+                    Label("打开 LaTeX 项目", systemImage: "curlybraces.square")
+                } description: {
+                    Text("打开 LaTeX 项目文件夹，在同一个窗口中修改源码、预览 PDF 和翻译选区。")
+                } actions: {
+                    Button("打开项目文件夹…") { model.pickProject() }
+                        .buttonStyle(.borderedProminent)
+                }
+            } else {
+                workspace
+            }
+        }
+        .navigationTitle(model.projectFolder?.lastPathComponent ?? "写作工作区")
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button("打开 LaTeX 项目…", systemImage: "folder") { model.pickProject() }
+                    .help("打开项目文件夹或主 .tex 文件")
+                Button("保存源码", systemImage: "externaldrive.badge.checkmark", action: saveSources)
+                    .help("保存源码并记录版本（⌃S 或 ⌘S）")
+                    .disabled(model.projectFolder == nil)
+                Button("编译 PDF", systemImage: "arrow.clockwise") { model.buildNow() }
+                    .help("立即编译 PDF 预览")
+                    .keyboardShortcut("b")
+                    .disabled(model.mainFile == nil || model.isBuilding)
+                Button("版本历史", systemImage: "clock.arrow.circlepath") { historyVisible = true }
+                    .help("查看版本与变更")
+                    .disabled(model.projectFolder == nil)
+                Button("导出 PDF…", systemImage: "square.and.arrow.up", action: exportPDF)
+                    .help("将当前预览导出为 PDF")
+                    .disabled(model.document == nil)
+            }
+        }
+        .background {
+            WritingSaveShortcut(isEnabled: model.projectFolder != nil, save: saveSources)
+                .accessibilityHidden(true)
+        }
+        .confirmationDialog("从磁盘重新载入源码？", isPresented: $confirmReload) {
+            Button("丢弃此文件的未保存修改", role: .destructive) {
+                model.reloadSelectedSource(discardChanges: true)
+            }
+        } message: {
+            Text("会恢复到此 .tex 文件当前保存在磁盘上的版本。")
+        }
+        .alert("无法导出 PDF", isPresented: Binding(get: { exportError != nil }, set: { if !$0 { exportError = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(exportError ?? "")
+        }
+        .sheet(isPresented: $settingsVisible) { APISettings(model: translation) }
+        .sheet(isPresented: $historyVisible) { WritingHistoryView(model: model) }
+        .translationTask(translation.localConfiguration) { session in
+            await translation.runLocal(session)
+        }
+        .onChange(of: model.projectFolder) { _, _ in
+            expandedFolders = []
+            revealSelectedFile()
+            pane = .source
+            showLog = false
+        }
+        .onChange(of: model.document) { _, _ in translation.resetSelection() }
+        .onChange(of: model.sourceJump) { _, jump in
+            if jump != nil { pane = .source }
+        }
+        .onChange(of: model.selectedFile) { _, _ in revealSelectedFile() }
+        .onDisappear { translation.resetSelection() }
+    }
+
+    private var workspace: some View {
+        VStack(spacing: 0) {
+            HSplitView {
+                projectSidebar
+                    .frame(minWidth: 170, idealWidth: 207, maxWidth: 320, maxHeight: .infinity)
+
+                VStack(spacing: 0) {
+                    paneHeader {
+                        Label("PDF 预览", systemImage: "doc.richtext")
+                        Spacer()
+                        if let document = model.document {
+                            Text("\(document.pageCount) 页").foregroundStyle(.secondary)
+                        }
+                    }
+                    Divider()
+                    ZStack {
+                        WritingPDFCanvas(model: model, translator: translation, translatesSelection: pane == .translation)
+                        if model.document == nil {
+                            ContentUnavailableView(
+                                model.isBuilding ? "正在生成 PDF…" : "等待 PDF 预览",
+                                systemImage: "doc.richtext",
+                                description: Text("编译成功后，预览会自动显示在这里。")
+                            )
+                            .allowsHitTesting(false)
+                        }
+                    }
+                    .frame(maxHeight: .infinity)
+                    .background(Color(nsColor: .underPageBackgroundColor))
+                }
+                .frame(minWidth: 340, idealWidth: 624, maxWidth: .infinity, maxHeight: .infinity)
+
+                VStack(spacing: 0) {
+                    paneHeader {
+                        Picker("右侧面板", selection: $pane) {
+                            Text("LaTeX").tag(Pane.source)
+                            Text("翻译").tag(Pane.translation)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 154)
+                        Spacer()
+                        if pane == .translation {
+                            Button("API 设置", systemImage: "gearshape") { settingsVisible = true }
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(.borderless)
+                                .help("API 设置")
+                        }
+                    }
+                    Divider()
+                    ZStack(alignment: .topLeading) {
+                        sourcePane
+                            .opacity(pane == .source ? 1 : 0)
+                            .allowsHitTesting(pane == .source)
+                            .accessibilityHidden(pane != .source)
+                        if pane == .translation {
+                            TranslationPane(
+                                model: translation,
+                                openSettings: { settingsVisible = true },
+                                selectionHint: "在中间的 PDF 里选中英文，中文会显示在这里。"
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                            .background(.windowBackground)
+                        }
+                    }
+                }
+                .frame(minWidth: 325, idealWidth: 485, maxWidth: .infinity, maxHeight: .infinity)
+            }
+            Divider()
+            if let error = model.errorMessage {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+            }
+            if showLog && !model.buildLog.isEmpty {
+                ScrollView([.horizontal, .vertical]) {
+                    Text(verbatim: model.buildLog)
+                        .font(.system(size: 11, design: .monospaced))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                }
+                .frame(height: 148)
+                .background(Color(nsColor: .textBackgroundColor))
+                Divider()
+            }
+            HStack(spacing: 10) {
+                if model.isBuilding { ProgressView().controlSize(.small) }
+                Text(model.status).lineLimit(2)
+                Spacer()
+                Text("Control + 点击双向定位").fixedSize()
+                Picker("编译引擎", selection: Binding(get: { model.engine }, set: model.setEngine)) {
+                    ForEach(LatexEngine.allCases) { engine in
+                        Text(engine.title).tag(engine)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+                Button(showLog ? "收起日志" : "编译日志") { showLog.toggle() }
+                    .disabled(model.buildLog.isEmpty)
+            }
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+        }
+    }
+
+    private var projectSidebar: some View {
+        VStack(spacing: 0) {
+            paneHeader {
+                Label("项目文件", systemImage: "folder")
+                Spacer()
+                Button("刷新项目文件", systemImage: "arrow.clockwise") { model.refreshProjectTree() }
+                    .buttonStyle(.borderless)
+                    .labelStyle(.iconOnly)
+                    .help("刷新项目文件")
+                    .disabled(model.projectFolder == nil)
+            }
+            Divider()
+            List {
+                ForEach(model.projectTree) { item in
+                    ProjectFileRow(
+                        item: item,
+                        selected: model.selectedFile,
+                        main: model.mainFile,
+                        expandedFolders: $expandedFolders,
+                        open: { file in
+                            model.selectSource(file)
+                            if model.selectedFile == file { pane = .source }
+                        },
+                        setMain: { file in model.setMainFile(file) }
+                    )
+                }
+            }
+            .listStyle(.sidebar)
+            Divider()
+            HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("编译主文件").font(.system(size: 10)).foregroundStyle(.secondary)
+                    Text(model.mainFile.map(model.sourceDisplayName(for:)) ?? "请选择主文件")
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 0)
+                Button("选择编译主文件…", systemImage: "ellipsis.circle") { model.chooseMainFile() }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .help("选择编译主文件")
+                    .disabled(model.projectFolder == nil)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+        }
+        .background(.windowBackground)
+    }
+
+    private var sourcePane: some View {
+        VStack(spacing: 0) {
+            if let file = model.selectedFile {
+                paneHeader {
+                    Label(model.sourceDisplayName(for: file), systemImage: "chevron.left.forwardslash.chevron.right")
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(file.path)
+                    Spacer(minLength: 6)
+                    Text("第 \(cursor.line) 行 · 第 \(cursor.column) 列")
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                    Menu {
+                        Button("从磁盘重新载入") {
+                            if model.selectedSourceHasUnsavedChanges {
+                                confirmReload = true
+                            } else {
+                                model.reloadSelectedSource()
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .accessibilityLabel("源码文件操作")
+                }
+                Divider()
+                LatexSourceEditor(
+                    file: file,
+                    text: model.sourceText,
+                    jump: model.sourceJump,
+                    isActive: pane == .source,
+                    edit: model.editSource,
+                    navigate: { model.jumpFromSource(line: $0.line, column: $0.column) },
+                    cursorChanged: { cursor = $0 }
+                )
+            } else {
+                ContentUnavailableView("选择一个源码文件", systemImage: "curlybraces")
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func revealSelectedFile() {
+        guard let file = model.selectedFile, let root = model.projectFolder else { return }
+        var parent = file.deletingLastPathComponent()
+        while parent != root && parent.path != "/" {
+            expandedFolders.insert(parent)
+            parent.deleteLastPathComponent()
+        }
+    }
+
+    private func paneHeader<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: 8, content: content)
+            .font(.system(size: 12, weight: .medium))
+            .padding(.horizontal, 12)
+            .frame(height: 33)
+            .background(.windowBackground)
+    }
+
+    private func saveSources() {
+        _ = model.saveExplicitly()
+    }
+
+    private func exportPDF() {
+        guard let document = model.document else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.nameFieldStringValue = (model.mainFile?.deletingPathExtension().lastPathComponent ?? "论文") + ".pdf"
+        panel.directoryURL = model.mainFile?.deletingLastPathComponent()
+        panel.begin { result in
+            guard result == .OK, let url = panel.url else { return }
+            guard document.write(to: url) else {
+                exportError = "无法写入所选位置。"
+                return
+            }
+        }
+    }
+}
+
+private struct WritingSaveShortcut: NSViewRepresentable {
+    let isEnabled: Bool
+    let save: () -> Void
+
+    func makeNSView(context: Context) -> ShortcutView { ShortcutView() }
+
+    func updateNSView(_ view: ShortcutView, context: Context) {
+        view.save = isEnabled ? save : nil
+    }
+
+    final class ShortcutView: NSView {
+        var save: (() -> Void)?
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, let window, event.window === window, window.isKeyWindow,
+                      window.attachedSheet == nil, let save,
+                      event.charactersIgnoringModifiers?.lowercased() == "s" else { return event }
+                let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+                guard modifiers == .command || modifiers == .control,
+                      (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true else { return event }
+                if !event.isARepeat { save() }
+                return nil
+            }
+        }
+
+        deinit {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+        }
+    }
+}
+
+private struct ProjectFileRow: View {
+    let item: WritingProjectItem
+    let selected: URL?
+    let main: URL?
+    @Binding var expandedFolders: Set<URL>
+    let open: (URL) -> Void
+    let setMain: (URL) -> Void
+
+    var body: some View {
+        if let children = item.children {
+            DisclosureGroup(isExpanded: Binding(
+                get: { expandedFolders.contains(item.url) },
+                set: { if $0 { expandedFolders.insert(item.url) } else { expandedFolders.remove(item.url) } }
+            )) {
+                ForEach(children) { child in
+                    ProjectFileRow(item: child, selected: selected, main: main, expandedFolders: $expandedFolders,
+                                   open: open, setMain: setMain)
+                }
+            } label: {
+                Label(item.name, systemImage: "folder").lineLimit(1)
+            }
+        } else if item.isEditable {
+            Button { open(item.url) } label: { fileLabel(icon: "doc.text") }
+                .buttonStyle(.plain)
+                .listRowBackground(selected == item.url ? Color.accentColor.opacity(0.17) : Color.clear)
+                .accessibilityAddTraits(selected == item.url ? .isSelected : [])
+                .contextMenu {
+                    if item.url.pathExtension.lowercased() == "tex" && item.url != main {
+                        Button("设为编译主文件") { setMain(item.url) }
+                    }
+                    Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
+                }
+        } else {
+            fileLabel(icon: "doc")
+                .foregroundStyle(.secondary)
+                .contextMenu {
+                    Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
+                }
+        }
+    }
+
+    private func fileLabel(icon: String) -> some View {
+        HStack(spacing: 5) {
+            Label(item.name, systemImage: icon).lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 0)
+            if item.url == main {
+                Text("主文件").font(.caption2).foregroundStyle(.secondary).fixedSize()
+            }
+        }
+        .contentShape(Rectangle())
+        .help(item.name)
+    }
+}
+
+@MainActor
+private final class ControlClickMonitor {
+    private let eventMonitor: Any?
+
+    init(view: NSView, action: @escaping (NSPoint) -> Bool) {
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak view] event in
+            guard let view, let window = view.window, event.window === window,
+                  event.modifierFlags.contains(.control) else { return event }
+            let point = view.convert(event.locationInWindow, from: nil)
+            guard view.visibleRect.contains(point), action(point) else { return event }
+            return nil
+        }
+    }
+
+    deinit {
+        if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
+    }
+}
+
+private struct WritingPDFCanvas: NSViewRepresentable {
+    @ObservedObject var model: WritingWorkspaceModel
+    let translator: PDFSelectionTranslator
+    let translatesSelection: Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator(model: model, translator: translator) }
+
+    func makeNSView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.displayMode = .singlePageContinuous
+        view.displayDirection = .vertical
+        view.displaysPageBreaks = true
+        view.backgroundColor = .underPageBackgroundColor
+        view.minScaleFactor = 0.15
+        view.maxScaleFactor = 6
+        view.autoScales = true
+        context.coordinator.observe(view)
+        return view
+    }
+
+    func updateNSView(_ view: PDFView, context: Context) {
+        let document = model.document
+        context.coordinator.replaceDocument(document, in: view)
+        context.coordinator.configureTranslation(translatesSelection, in: view)
+        if let jump = model.pdfJump {
+            context.coordinator.apply(jump, in: view)
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        private weak var model: WritingWorkspaceModel?
+        private weak var translator: PDFSelectionTranslator?
+        private var monitor: ControlClickMonitor?
+        private var selectionObserver: NSObjectProtocol?
+        private var translatesSelection = false
+        private var lastJump: UUID?
+
+        init(model: WritingWorkspaceModel, translator: PDFSelectionTranslator) {
+            self.model = model
+            self.translator = translator
+        }
+
+        deinit {
+            if let selectionObserver { NotificationCenter.default.removeObserver(selectionObserver) }
+        }
+
+        func observe(_ view: PDFView) {
+            selectionObserver = NotificationCenter.default.addObserver(forName: .PDFViewSelectionChanged, object: view, queue: .main) { [weak self, weak view] _ in
+                Task { @MainActor in
+                    if let view { self?.translateSelection(in: view) }
+                }
+            }
+            monitor = ControlClickMonitor(view: view) { [weak self, weak view] point in
+                guard let view, let document = view.document,
+                      let page = view.page(for: point, nearest: false) else { return false }
+                let index = document.index(for: page)
+                guard (0..<document.pageCount).contains(index) else { return false }
+                let media = self?.pageBounds(page) ?? .zero
+                let coordinate = view.convert(point, to: page)
+                self?.model?.jumpFromPDF(pageNumber: index + 1, x: coordinate.x - media.minX, y: media.maxY - coordinate.y)
+                return true
+            }
+        }
+
+        func configureTranslation(_ enabled: Bool, in view: PDFView) {
+            guard translatesSelection != enabled else { return }
+            translatesSelection = enabled
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, translatesSelection == enabled else { return }
+                if enabled, let view {
+                    translateSelection(in: view)
+                } else {
+                    translator?.resetSelection()
+                }
+            }
+        }
+
+        private func translateSelection(in view: PDFView) {
+            guard translatesSelection, let document = view.document, document === model?.document else { return }
+            translator?.changeSelection(view.currentSelection)
+        }
+
+        func replaceDocument(_ document: PDFDocument?, in view: PDFView) {
+            guard view.document !== document else { return }
+            let position = view.documentView?.enclosingScrollView.flatMap { ReadingPosition(from: view, scrollView: $0) }
+            view.document = document
+            view.highlightedSelections = nil
+            guard let document, let position else {
+                view.autoScales = true
+                return
+            }
+            DispatchQueue.main.async { [weak view] in
+                guard let view, view.document === document,
+                      let scrollView = view.documentView?.enclosingScrollView else { return }
+                _ = position.restore(in: view, scrollView: scrollView)
+            }
+        }
+
+        func apply(_ jump: WritingWorkspaceModel.PDFJump, in view: PDFView) {
+            guard lastJump != jump.id, let document = view.document,
+                  (1...document.pageCount).contains(jump.location.page),
+                  let page = document.page(at: jump.location.page - 1) else { return }
+            lastJump = jump.id
+            let bounds = pageBounds(page)
+            let point = CGPoint(x: bounds.minX + jump.location.x, y: bounds.maxY - jump.location.y)
+            DispatchQueue.main.async { [weak view] in
+                guard let view, view.document === document else { return }
+                let matchedText = jump.location.selectionRange.flatMap { range -> PDFSelection? in
+                    let count = page.numberOfCharacters
+                    guard range.location >= 0, range.location < count,
+                          range.length > 0, range.length <= count - range.location else { return nil }
+                    return page.selection(for: range)
+                }
+                let selection = matchedText
+                    ?? page.selectionForLine(at: point)
+                    ?? page.selectionForLine(at: CGPoint(x: point.x + 3, y: point.y + 4))
+                if let selection {
+                    selection.color = NSColor.systemBlue.withAlphaComponent(0.25)
+                    view.highlightedSelections = [selection]
+                    view.go(to: selection.bounds(for: page).insetBy(dx: -7, dy: -12), on: page)
+                } else {
+                    view.highlightedSelections = nil
+                    view.go(to: CGRect(x: point.x - 4, y: point.y - 11, width: 8, height: 22), on: page)
+                }
+            }
+        }
+
+        private func pageBounds(_ page: PDFPage) -> CGRect {
+            page.pageRef?.getBoxRect(.mediaBox) ?? page.bounds(for: .mediaBox)
+        }
+    }
+}
+
+private struct SourceCursor: Equatable {
+    let line: Int
+    let column: Int
+
+    init(line: Int, column: Int) {
+        self.line = line
+        self.column = column
+    }
+
+    init(in text: NSString, at location: Int) {
+        let index = min(max(location, 0), text.length)
+        var line = 1
+        var start = 0
+        while start < index {
+            let range = text.lineRange(for: NSRange(location: start, length: 0))
+            let end = NSMaxRange(range)
+            guard end <= index && range.length > 0,
+                  text.rangeOfCharacter(from: .newlines, options: .backwards, range: range).location != NSNotFound else { break }
+            start = end
+            line += 1
+        }
+        self.init(line: line, column: index - start + 1)
+    }
+
+    func range(in text: NSString) -> NSRange {
+        var start = 0
+        for _ in 1..<max(line, 1) {
+            guard start < text.length else { break }
+            start = NSMaxRange(text.lineRange(for: NSRange(location: start, length: 0)))
+        }
+        var contentsEnd = start
+        text.getLineStart(nil, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: start, length: 0))
+        let offset = min(start + max(column - 1, 0), contentsEnd)
+        return NSRange(location: offset, length: 0)
+    }
+}
+
+private struct LatexSourceEditor: NSViewRepresentable {
+    let file: URL
+    let text: String
+    let jump: WritingWorkspaceModel.SourceJump?
+    let isActive: Bool
+    let edit: (String) -> Void
+    let navigate: (SourceCursor) -> Void
+    let cursorChanged: (SourceCursor) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSTextView.scrollableTextView()
+        guard let editor = scroll.documentView as? NSTextView else { return scroll }
+        editor.delegate = context.coordinator
+        editor.setAccessibilityLabel("LaTeX 源码")
+        editor.isRichText = false
+        editor.allowsUndo = true
+        editor.isAutomaticQuoteSubstitutionEnabled = false
+        editor.isAutomaticDashSubstitutionEnabled = false
+        editor.isAutomaticTextReplacementEnabled = false
+        editor.isAutomaticSpellingCorrectionEnabled = false
+        editor.isContinuousSpellCheckingEnabled = false
+        editor.isAutomaticLinkDetectionEnabled = false
+        editor.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+        editor.textContainerInset = NSSize(width: 11, height: 11)
+        context.coordinator.observe(editor)
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let editor = scroll.documentView as? NSTextView else { return }
+        context.coordinator.parent = self
+        context.coordinator.update(editor)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: LatexSourceEditor
+        private var activeFile: URL?
+        private var lastJump: UUID?
+        private var applyingUpdate = false
+        private var monitor: ControlClickMonitor?
+
+        init(parent: LatexSourceEditor) { self.parent = parent }
+
+        func observe(_ editor: NSTextView) {
+            monitor = ControlClickMonitor(view: editor) { [weak self, weak editor] point in
+                guard let self, let editor, parent.isActive else { return false }
+                let index = editor.characterIndexForInsertion(at: point)
+                let cursor = SourceCursor(in: editor.string as NSString, at: index)
+                editor.setSelectedRange(NSRange(location: min(index, (editor.string as NSString).length), length: 0))
+                parent.navigate(cursor)
+                return true
+            }
+        }
+
+        func update(_ editor: NSTextView) {
+            if !parent.isActive, editor.window?.firstResponder === editor {
+                editor.window?.makeFirstResponder(nil)
+            }
+            editor.isEditable = parent.isActive
+            guard parent.isActive else { return }
+            guard activeFile != parent.file || !editor.hasMarkedText() else { return }
+            applyingUpdate = true
+            defer { applyingUpdate = false }
+            if activeFile != parent.file || editor.string != parent.text {
+                activeFile = parent.file
+                editor.undoManager?.removeAllActions(withTarget: editor)
+                editor.string = parent.text
+                editor.setSelectedRange(NSRange(location: 0, length: 0))
+                editor.scrollRangeToVisible(NSRange(location: 0, length: 0))
+                reportCursor(editor, at: 0)
+            }
+            guard let jump = parent.jump, jump.file == activeFile, jump.id != lastJump else { return }
+            lastJump = jump.id
+            let contents = editor.string as NSString
+            let offset = SourceCursor(line: jump.line, column: jump.column).range(in: contents)
+            editor.window?.makeFirstResponder(editor)
+            editor.setSelectedRange(offset)
+            editor.scrollRangeToVisible(offset)
+            let line = contents.lineRange(for: offset)
+            if line.length > 0 { editor.showFindIndicator(for: line) }
+            reportCursor(editor, at: offset.location)
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard !applyingUpdate, let editor = notification.object as? NSTextView, !editor.hasMarkedText() else { return }
+            parent.edit(editor.string)
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard !applyingUpdate, let editor = notification.object as? NSTextView else { return }
+            reportCursor(editor, at: editor.selectedRange().location)
+        }
+
+        private func reportCursor(_ editor: NSTextView, at location: Int) {
+            let cursor = SourceCursor(in: editor.string as NSString, at: location)
+            let file = activeFile
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.activeFile == file else { return }
+                self.parent.cursorChanged(cursor)
+            }
+        }
+    }
+}
