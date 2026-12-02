@@ -14,6 +14,7 @@ struct PaperCompanionApp: App {
     @NSApplicationDelegateAdaptor(PaperWorkspaceLifecycle.self) private var lifecycle
     @StateObject private var model = ReaderModel()
     @StateObject private var writing = WritingWorkspaceModel()
+    @StateObject private var updates = PaperUpdates()
 
     var body: some Scene {
         Window("纸间", id: "reader") {
@@ -33,6 +34,14 @@ struct PaperCompanionApp: App {
         .defaultSize(width: 1320, height: 840)
         .windowResizability(.contentMinSize)
         .commands {
+            CommandGroup(after: .appInfo) {
+                if updates.isConfigured {
+                    Button("检查更新…", action: updates.check).disabled(!updates.canCheck)
+                    Toggle("自动检查更新", isOn: Binding(
+                        get: { updates.automaticallyChecks }, set: updates.setAutomaticChecks
+                    ))
+                }
+            }
             CommandGroup(replacing: .newItem) {
                 Button("打开 PDF…") { model.pickPDF() }
                     .keyboardShortcut("o")
@@ -1202,7 +1211,7 @@ struct APISettings: View {
             }
             .textFieldStyle(.roundedBorder)
 
-            Text("密钥保存在 macOS 钥匙串。API 翻译只发送选区，自动分类发送标题和开头的文字片段。")
+            Text("密钥保存在 macOS 钥匙串，更新后可以继续使用。若 macOS 要求重新授权，可点「授权已保存的密钥」。API 翻译发送选区，自动分类发送标题和开头的文字片段。")
                 .font(.system(size: 12)).foregroundStyle(.secondary)
             if !result.isEmpty {
                 Text(result).font(.system(size: 12))
@@ -1211,6 +1220,8 @@ struct APISettings: View {
             }
             HStack {
                 Button("测试翻译") { test() }.disabled(testTask != nil)
+                Button("授权已保存的密钥", action: authorizeSavedKey)
+                    .disabled(!key.isEmpty || (try? config.credentialAccount()) == nil || testTask != nil)
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("保存设置") {
@@ -1230,6 +1241,17 @@ struct APISettings: View {
         .frame(width: 482)
         .onAppear { config = model.preferences.api }
         .onDisappear { testTask?.cancel() }
+    }
+
+    private func authorizeSavedKey() {
+        do {
+            try model.authorizeSavedAPIKey(config)
+            result = "已读取钥匙串中的密钥。"
+            isError = false
+        } catch {
+            result = error.localizedDescription
+            isError = true
+        }
     }
 
     private func test() {

@@ -1,5 +1,10 @@
 PaperCompanion third-party notices
 
+Sparkle 2.10.1 and its bundled components are distributed under their
+upstream licenses. The distribution license text is included as
+Sparkle-LICENSE.txt in the bundled application.
+Source: https://github.com/sparkle-project/Sparkle/tree/2.10.1
+
 SwiftMath 1.7.3 © 2023 Computer Inspirations, under the MIT License.
 The SwiftMath MIT text is included as Vendor/SwiftMath/LICENSE in source
 and as SwiftMath-LICENSE.txt in the bundled application.

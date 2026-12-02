@@ -10,7 +10,8 @@ let package = Package(
         .executableTarget(
             name: "PaperCompanion",
             dependencies: [.product(name: "SwiftMath", package: "SwiftMath")],
-            path: "Sources"
+            path: "Sources",
+            linkerSettings: [.linkedFramework("Sparkle")]
         )
     ]
 )

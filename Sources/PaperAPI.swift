@@ -75,50 +75,99 @@ struct APIConfiguration: Codable, Equatable {
 }
 
 protocol PaperCredentials {
-    func key(for account: String) throws -> String?
+    func key(for account: String, allowingInteraction: Bool) throws -> String?
+    func hasKey(for account: String) throws -> Bool
     func set(_ key: String?, for account: String) throws
 }
 
 struct KeychainCredentials: PaperCredentials {
+    private static let interactionLock = NSLock()
+
     private var service: String { (Bundle.main.bundleIdentifier ?? "local.papercompanion") + ".api" }
 
     private func query(_ account: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
     }
 
-    func key(for account: String) throws -> String? {
+    func hasKey(for account: String) throws -> Bool {
+        var request = query(account)
+        request[kSecReturnAttributes as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = withInteraction(allowed: false) { SecItemCopyMatching(request as CFDictionary, &result) }
+        if status == errSecItemNotFound { return false }
+        guard status == errSecSuccess else { throw failure(status, message: "无法检查已保存的 API 密钥。") }
+        return true
+    }
+
+    func key(for account: String, allowingInteraction: Bool) throws -> String? {
         var request = query(account)
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(request as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data else {
-            throw ReaderError.message("无法读取 macOS 钥匙串中的 API 密钥。")
+        let status = withInteraction(allowed: allowingInteraction) {
+            SecItemCopyMatching(request as CFDictionary, &result)
         }
-        return String(data: data, encoding: .utf8)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else {
+            throw failure(status, message: "无法读取 macOS 钥匙串中的 API 密钥。")
+        }
+        guard let data = result as? Data, let key = String(data: data, encoding: .utf8) else {
+            throw ReaderError.message("已保存的 API 密钥格式无效。请在「API 设置」重新保存密钥。")
+        }
+        return key
     }
 
     func set(_ key: String?, for account: String) throws {
         let request = query(account)
         guard let key else {
-            let status = SecItemDelete(request as CFDictionary)
+            let status = withInteraction(allowed: true) { SecItemDelete(request as CFDictionary) }
             guard status == errSecSuccess || status == errSecItemNotFound else {
-                throw ReaderError.message("无法从钥匙串移除 API 密钥。")
+                throw failure(status, message: "无法从钥匙串移除 API 密钥。")
             }
             return
         }
 
         let data = Data(key.utf8)
-        let status = SecItemUpdate(request as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if status == errSecItemNotFound {
+        let values = [kSecValueData as String: data]
+        let status = withInteraction(allowed: true) {
+            let updated = SecItemUpdate(request as CFDictionary, values as CFDictionary)
+            guard updated == errSecItemNotFound else { return updated }
             var attributes = request
             attributes[kSecValueData as String] = data
-            guard SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess else {
-                throw ReaderError.message("无法将 API 密钥保存到 macOS 钥匙串。")
+            let added = SecItemAdd(attributes as CFDictionary, nil)
+            if added == errSecDuplicateItem {
+                return SecItemUpdate(request as CFDictionary, values as CFDictionary)
             }
-        } else if status != errSecSuccess {
-            throw ReaderError.message("无法更新 macOS 钥匙串中的 API 密钥。")
+            return added
+        }
+        guard status == errSecSuccess else {
+            throw failure(status, message: "无法将 API 密钥保存到 macOS 钥匙串。")
+        }
+    }
+
+    private func withInteraction(allowed: Bool, _ operation: () -> OSStatus) -> OSStatus {
+        Self.interactionLock.withLock {
+            // The original items use the login keychain. Its app-access prompt is
+            // controlled separately from the data-protection keychain's LAContext.
+            guard !allowed else { return operation() }
+            var previous = DarwinBoolean(false)
+            let current = SecKeychainGetUserInteractionAllowed(&previous)
+            guard current == errSecSuccess else { return current }
+            guard previous.boolValue else { return operation() }
+            let changed = SecKeychainSetUserInteractionAllowed(false)
+            guard changed == errSecSuccess else { return changed }
+            defer { _ = SecKeychainSetUserInteractionAllowed(previous.boolValue) }
+            return operation()
+        }
+    }
+
+    private func failure(_ status: OSStatus, message: String) -> ReaderError {
+        switch status {
+        case errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled:
+            return .message("macOS 尚未授权访问 API 密钥。请打开「API 设置」，点击「授权已保存的密钥」，并按提示输入「登录」钥匙串密码。")
+        default:
+            return .message(message)
         }
     }
 }

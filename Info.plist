@@ -8,11 +8,18 @@
   <key>CFBundleExecutable</key><string>PaperCompanion</string>
   <key>CFBundleIdentifier</key><string>io.yiban.papercompanion</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.5.0</string>
-  <key>CFBundleVersion</key><string>9</string>
+  <key>CFBundleShortVersionString</key><string>1.6.0</string>
+  <key>CFBundleVersion</key><string>10</string>
   <key>CFBundleIconFile</key><string>PaperCompanion</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>SUFeedURL</key><string>https://github.com/JavisOS/papercompanion/releases/latest/download/appcast.xml</string>
+  <key>SUPublicEDKey</key><string>KvBbUvXQDVuzx6sUf/o7/MVocyqVNYaSO3OkA4/ggjM=</string>
+  <key>SUEnableAutomaticChecks</key><true/>
+  <key>SUAllowsAutomaticUpdates</key><false/>
+  <key>SUVerifyUpdateBeforeExtraction</key><true/>
+  <key>SURequireSignedFeed</key><true/>
+  <key>SUSignedFeedFailureExpirationInterval</key><integer>0</integer>
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>

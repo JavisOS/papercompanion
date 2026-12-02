@@ -28,6 +28,9 @@ resources="$bundle/Contents/Resources"
 mkdir -p "$bundle/Contents/MacOS" "$resources" "$stage/module-cache"
 export CLANG_MODULE_CACHE_PATH="$stage/module-cache"
 export SWIFTPM_MODULECACHE_OVERRIDE="$stage/module-cache"
+source "$project/sparkle-build.sh"
+sparkle="$stage/sparkle"
+prepare_sparkle "$sparkle"
 
 build_architecture() (
     local architecture="$1"
@@ -37,6 +40,9 @@ build_architecture() (
         --security-path "$stage/swiftpm-security" --manifest-cache local
         --triple "$architecture-apple-macos15.0" --configuration release --product PaperCompanion
         -debug-info-format none --jobs 4
+        -Xswiftc -F -Xswiftc "$sparkle"
+        -Xlinker -F -Xlinker "$sparkle"
+        -Xlinker -rpath -Xlinker '@executable_path/../Frameworks'
     )
     if [[ "${PAPERCOMPANION_SWIFTPM_NO_SANDBOX:-0}" == 1 ]]; then
         options+=(--disable-sandbox)
@@ -64,6 +70,7 @@ cp "$project/Info.plist" "$bundle/Contents/Info.plist"
 cp "$project/Resources/PaperCompanion.icns" "$project/THIRD-PARTY-NOTICES.txt" "$resources/"
 cp "$project/LICENSE" "$resources/LICENSE.txt"
 cp "$project/Vendor/SwiftMath/LICENSE" "$resources/SwiftMath-LICENSE.txt"
+embed_sparkle "$sparkle" "$bundle"
 identifier="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$bundle/Contents/Info.plist")"
 xattr -cr "$bundle"
 codesign --force --sign - --identifier "$identifier" "$bundle"

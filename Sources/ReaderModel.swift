@@ -640,9 +640,10 @@ fileprivate final class ReaderTranslationPreferences {
         value = preferences
     }
 
-    func requiredKey(_ config: APIConfiguration) throws -> String {
+    func requiredKey(_ config: APIConfiguration, allowingInteraction: Bool = false) throws -> String {
         _ = try config.checkedModel()
-        guard let key = try credentials.key(for: config.credentialAccount()), !key.isEmpty else {
+        guard let key = try credentials.key(for: config.credentialAccount(), allowingInteraction: allowingInteraction),
+              !key.isEmpty else {
             throw ReaderError.message("请先配置 API 地址、模型和密钥。")
         }
         return key
@@ -699,7 +700,7 @@ final class PDFSelectionTranslator: ObservableObject {
     var isAPIConfigured: Bool {
         guard let account = try? preferences.api.credentialAccount(),
               (try? preferences.api.checkedModel()) != nil else { return false }
-        return (try? settings.credentials.key(for: account))?.isEmpty == false
+        return (try? settings.credentials.hasKey(for: account)) == true
     }
 
     @discardableResult
@@ -789,7 +790,7 @@ final class PDFSelectionTranslator: ObservableObject {
         }
     }
 
-    private func scheduleTranslation(debounce: Bool) {
+    private func scheduleTranslation(debounce: Bool, authorizedCredential: (account: String, key: String)? = nil) {
         cancelTranslation()
         translationBlocks = []
         translationError = nil
@@ -817,7 +818,12 @@ final class PDFSelectionTranslator: ObservableObject {
                 } else {
                     guard sourceLength <= 14_000 else { throw ReaderError.message("选区较长，请分段翻译。") }
                     let config = preferences.api
-                    let key = try settings.requiredKey(config)
+                    let key: String
+                    if let authorizedCredential, try config.credentialAccount() == authorizedCredential.account {
+                        key = authorizedCredential.key
+                    } else {
+                        key = try settings.requiredKey(config)
+                    }
                     let output = try await translateProse(in: job) {
                         try await api.translateParagraphs($0, config: config, key: key)
                     }
@@ -903,23 +909,35 @@ final class PDFSelectionTranslator: ObservableObject {
         _ = try config.checkedModel()
         let account = try config.credentialAccount()
         let replacement = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let authorizedKey: String
         if !replacement.isEmpty {
             guard replacement.rangeOfCharacter(from: .controlCharacters) == nil else {
                 throw ReaderError.message("API 密钥应为一行。")
             }
             try settings.credentials.set(replacement, for: account)
+            authorizedKey = replacement
         } else {
-            _ = try settings.requiredKey(config)
+            authorizedKey = try settings.requiredKey(config, allowingInteraction: true)
         }
         var updated = preferences
         updated.api = config
         try settings.save(updated)
-        if preferences.mode == .api { retranslate() }
+        if preferences.mode == .api {
+            scheduleTranslation(debounce: false, authorizedCredential: (account, authorizedKey))
+        }
+    }
+
+    func authorizeSavedAPIKey(_ config: APIConfiguration) throws {
+        let account = try config.credentialAccount()
+        let key = try settings.requiredKey(config, allowingInteraction: true)
+        if preferences.mode == .api, (try? preferences.api.credentialAccount()) == account {
+            scheduleTranslation(debounce: false, authorizedCredential: (account, key))
+        }
     }
 
     func testAPI(_ config: APIConfiguration, key: String) async throws -> String {
         let typed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveKey = try typed.isEmpty ? settings.requiredKey(config) : typed
+        let effectiveKey = try typed.isEmpty ? settings.requiredKey(config, allowingInteraction: true) : typed
         guard effectiveKey.rangeOfCharacter(from: .controlCharacters) == nil else {
             throw ReaderError.message("API 密钥应为一行。")
         }
