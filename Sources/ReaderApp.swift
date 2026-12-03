@@ -699,15 +699,18 @@ private struct SidePanel: View {
             }
             .padding(12)
             Divider()
-            switch model.panel {
-            case .translation:
-                TranslationPane(model: model.readerTranslation, openSettings: openSettings)
-            case .notes:
-                NotesPane(editNote: editNote)
-            case .explanation:
-                ExplanationPane(model: model, chat: model.explanation, openSettings: openExplanationSettings,
-                                insertNote: insertNote)
+            Group {
+                switch model.panel {
+                case .translation:
+                    TranslationPane(model: model.readerTranslation, openSettings: openSettings)
+                case .notes:
+                    NotesPane(editNote: editNote)
+                case .explanation:
+                    ExplanationPane(model: model, chat: model.explanation, openSettings: openExplanationSettings,
+                                    insertNote: insertNote)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .background(.windowBackground)
     }
@@ -733,7 +736,7 @@ struct TranslationPane: View {
                 .labelsHidden()
                 .frame(width: 111)
                 Button(action: model.retranslate) { Image(systemName: "arrow.clockwise") }
-                    .disabled(model.selectionText.isEmpty)
+                    .disabled(model.sourceBlocks.isEmpty)
                     .accessibilityLabel("重新翻译")
                     .help("重新翻译选区")
             }
@@ -743,7 +746,7 @@ struct TranslationPane: View {
             .background(secondarySurface)
             Divider()
 
-            if model.selectionText.isEmpty {
+            if model.sourceBlocks.isEmpty {
                 VStack(alignment: .leading, spacing: 11) {
                     Image(systemName: "character.cursor.ibeam")
                         .font(.system(size: 29, weight: .light))

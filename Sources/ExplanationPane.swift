@@ -312,7 +312,11 @@ struct ExplanationPane: View {
     }
 
     private var composer: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let documentID = chat.documentID
+        let draft = Binding(get: { chat.draft }, set: { value in
+            if chat.documentID == documentID { chat.draft = value }
+        })
+        return VStack(alignment: .leading, spacing: 8) {
             if let quote = chat.quote {
                 HStack(alignment: .top, spacing: 6) {
                     quotePreview(quote, lineLimit: 2)
@@ -322,20 +326,15 @@ struct ExplanationPane: View {
                         .accessibilityLabel("清除当前引用")
                 }
             }
-            ZStack(alignment: .topLeading) {
-                if chat.draft.isEmpty {
-                    Text("输入你想问的问题…").foregroundStyle(.secondary)
-                        .padding(.horizontal, 9).padding(.vertical, 8).allowsHitTesting(false)
+            ExplanationComposerEditor(text: draft, send: sendQuestion)
+                .id(documentID)
+                .frame(minHeight: 55, idealHeight: 76, maxHeight: 95)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 7)
+                        .strokeBorder(Color(nsColor: .separatorColor))
+                        .allowsHitTesting(false)
                 }
-                TextEditor(text: $chat.draft)
-                    .font(.body)
-                    .scrollContentBackground(.hidden)
-                    .padding(4)
-                    .frame(minHeight: 55, idealHeight: 76, maxHeight: 95)
-                    .accessibilityLabel("问题")
-            }
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
-            .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Color(nsColor: .separatorColor)) }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) { searchOptions }
                 VStack(alignment: .leading, spacing: 5) { searchOptions }
@@ -356,16 +355,25 @@ struct ExplanationPane: View {
                 if chat.isSending {
                     Button("停止", action: chat.cancelReply)
                 } else {
-                    Button("发送", systemImage: "arrow.up.circle.fill") { model.sendExplanation() }
+                    Button("发送", systemImage: "arrow.up.circle.fill", action: sendQuestion)
                         .buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.return, modifiers: .command)
-                        .disabled(!model.isExplanationConfigured || chat.isMakingAnnotation || !chat.canSend)
+                        .disabled(!canSendQuestion)
+                        .help("回车发送，Shift + 回车换行")
                 }
             }
             .controlSize(.small)
         }
         .padding(10)
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var canSendQuestion: Bool { model.isExplanationConfigured && chat.canSend }
+
+    private func sendQuestion() {
+        let editor = NSApp.keyWindow?.firstResponder as? ExplanationQuestionTextView
+        guard editor?.hasMarkedText() != true else { return }
+        guard canSendQuestion else { return }
+        model.sendExplanation()
     }
 
     @ViewBuilder private var searchOptions: some View {

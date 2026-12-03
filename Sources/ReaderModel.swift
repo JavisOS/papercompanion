@@ -611,6 +611,10 @@ final class ReaderModel: ObservableObject {
             case .formula(let formula): formula.text
             }
         }.joined(separator: "\n\n")
+        guard !text.isEmpty else {
+            explanation.setQuote(nil)
+            return
+        }
         guard text.count <= ExplanationModel.maximumQuoteLength else {
             explanation.setQuote(nil)
             explanation.error = "引用较长，请选取不超过 12,000 字的一段内容。"
@@ -1200,8 +1204,7 @@ final class PDFSelectionTranslator: ObservableObject {
             do {
                 if debounce { try await Task.sleep(for: .milliseconds(360)) }
                 try Task.checkCancellation()
-                let extracted = selection.map { PDFSelectionLayout(selection: $0).blocks } ?? []
-                let blocks = extracted.isEmpty ? fallbackBlocks : extracted
+                let blocks = selection.map { PDFSelectionLayout(selection: $0).blocks } ?? fallbackBlocks
                 sourceBlocks = blocks
                 let job = SelectionJob(id: id, blocks: blocks)
                 guard blocks.contains(where: { if case .prose = $0 { return true }; return false }) else {
