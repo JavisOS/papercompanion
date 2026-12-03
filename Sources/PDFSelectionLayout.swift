@@ -203,7 +203,9 @@ struct PDFSelectionLayout {
             let divider = Self.columnDivider(in: cleanProse, pageBounds: bounds, height: height)
             self.divider = divider
             let bodyFragments = cleaned.filter { $0.text.contains(where: \.isLetter) }
-            gutterRanges = Self.gutterNumbers(in: lines, beside: bodyFragments, merged: merged, divider: divider, height: height)
+            let regularRails = Self.regularOuterRails(in: lines, beside: cleanProse, frame: bounds, height: height)
+            let sameRowLabels = Self.gutterNumbers(in: lines, beside: bodyFragments, merged: merged, divider: divider, height: height)
+            gutterRanges = Array(Set(regularRails + sameRowLabels))
         }
 
         func region(for line: Line) -> Region {
@@ -375,6 +377,48 @@ struct PDFSelectionLayout {
                 stop.pointee = true
             }
             return match
+        }
+
+        private static func regularOuterRails(in lines: [Line], beside prose: [Line], frame: CGRect, height: CGFloat) -> [NSRange] {
+            guard let bodyLeft = prose.map(\.bounds.minX).min(), let bodyRight = prose.map(\.bounds.maxX).max() else { return [] }
+            let detached = height * 0.7
+            let outerWidth = frame.width * 0.14
+            let leftLimit = min(bodyLeft - detached, frame.minX + outerWidth)
+            let rightLimit = max(bodyRight + detached, frame.maxX - outerWidth)
+            let labels = lines.compactMap { line -> (line: Line, value: Int)? in
+                guard (3...4).contains(line.text.utf8.count), let value = decimalNumber(line.text),
+                      line.bounds.width < height * 3 else { return nil }
+                return (line, value)
+            }
+
+            // A review template can number a fixed vertical grid even through headings,
+            // equations and blank space. Establish the rail from its own sequence and spacing.
+            func ranges(in rail: [(line: Line, value: Int)]) -> [NSRange] {
+                var found: [NSRange] = []
+                var run: [(line: Line, value: Int)] = []
+                func finishRun() {
+                    if run.count >= 8 { found += run.flatMap { $0.line.textRanges } }
+                    run.removeAll(keepingCapacity: true)
+                }
+                for label in rail.sorted(by: { $0.line.bounds.midY > $1.line.bounds.midY }) {
+                    if let first = run.first, let previous = run.last {
+                        let step = label.value - previous.value
+                        let pitch = (previous.line.bounds.midY - label.line.bounds.midY) / CGFloat(max(step, 1))
+                        let typicalPitch = run.count == 1 ? pitch
+                            : (first.line.bounds.midY - previous.line.bounds.midY) / CGFloat(previous.value - first.value)
+                        if !(1...3).contains(step) || !((height * 0.65)...(height * 2.4)).contains(pitch)
+                            || abs(pitch - typicalPitch) > height * 0.15
+                            || abs(label.line.bounds.midX - first.line.bounds.midX) > height * 0.35 {
+                            finishRun()
+                        }
+                    }
+                    run.append(label)
+                }
+                finishRun()
+                return found
+            }
+            return ranges(in: labels.filter { $0.line.bounds.maxX < leftLimit })
+                + ranges(in: labels.filter { $0.line.bounds.minX > rightLimit })
         }
 
         private static func gutterNumbers(
