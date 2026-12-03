@@ -16,7 +16,9 @@
 - 打开文字可选中的 PDF，选中英语段落，右侧会显示翻译。扫描件需要先添加 OCR 文本层。
 - 导入时可仅本次阅读、存入论文库，或存入并通过 API 自动分类。
 - 使用高亮、下划线和笔记记录重点。可导出带批注的 PDF 副本。
-- 论文库会跟踪同一磁盘上移动或改名的文件。已校验的本地 APFS 文件若路径和状态都未变，会直接打开。需要核对候选 PDF 时使用 SHA‑256。如果找不到原件，可用「重新关联文件…」选取。
+- 原文件在外部编辑器中改完后会自动刷新，尽量保留阅读位置和缩放。批注按 PDF 版本保存。论文库会优先查找同一磁盘上移动或改名的原件，并在需要时核对 SHA‑256。找不到原件时，可用「重新关联文件…」选取。
+- 对于反复覆盖保存的草稿，可在导入时或论文库条目的右键菜单中开启「跟随此路径（适合草稿）」。纸间会加载覆盖到该路径的新 PDF。
+- 在阅读区和写作区的 PDF 预览中，按住 Option（⌥）滚动鼠标滚轮，即可以指针位置为中心缩放。
 
 ## 解释与问答
 
@@ -35,7 +37,9 @@
 
 ## 本机数据与 API
 
-本机翻译使用 macOS 的 Translation 框架，首次使用时可能需要下载语言包。选择 API 翻译时，选中的文字会发送给配置的服务；启用 API 自动分类时，会发送论文标题和开头的文字摘录。应用支持 OpenAI、Anthropic、DeepSeek 以及相应的 HTTPS 兼容服务，API 密钥保存在 macOS 钥匙串。
+本机翻译使用 macOS 的 Translation 框架，首次使用时可能需要下载语言包。选择 API 翻译时，选中的文字会发送给配置的服务。启用 API 自动分类时，会发送论文标题和开头的文字摘录。API 密钥保存在 macOS 钥匙串。
+
+接口类型包括 OpenAI、Anthropic、DeepSeek、豆包（火山方舟）、Kimi、Qwen（阿里云百炼）、GLM、Gemini，以及 OpenAI 和 Anthropic 兼容中转。输入密钥后点「获取模型」，可以在服务商返回的列表中搜索和选择模型 ID。中转不提供列表时，可以手动填写并测试。百炼查询模型列表可填写对应的工作空间地址。
 
 保存过的密钥在升级时会保留。macOS 可能要求临时签名的新版本再次授权，可在「API 设置」里点「授权已保存的密钥」。系统弹窗要的是「登录」钥匙串密码。选择「拒绝」会保留原密钥。
 
@@ -73,7 +77,7 @@ xcrun swiftc -module-cache-path "$test_directory/module-cache" \
 2. 将 [Sparkle 2.10.1](https://github.com/sparkle-project/Sparkle/releases/tag/2.10.1) 的完整发行包解压到本机，再运行下方命令。脚本会生成 `appcast.xml`，核对签名并输出 ZIP 的 SHA‑256。
 
    ```bash
-   scripts/prepare-update.sh ./Sparkle-2.10.1 ./PaperCompanion-2.3.0-macOS.zip ./release-artifacts
+   scripts/prepare-update.sh ./Sparkle-2.10.1 ./PaperCompanion-2.4.0-macOS.zip ./release-artifacts
    ```
 
 3. 创建相同版本标签的 GitHub Release 草稿，附上原 ZIP、`appcast.xml` 和含 SHA‑256 的发布说明。确认附件齐全后再正式发布为最新稳定版本。应用会从最新 Release 读取 `appcast.xml`。

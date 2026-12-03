@@ -174,10 +174,16 @@ private struct ReaderRoot: View {
             set: { if !$0 { model.missingPaper = nil } }
         ), presenting: model.missingPaper) { missing in
             Button("重新关联文件…") { model.locate(missing.entry) }
+            if missing.contentMismatch, FileManager.default.fileExists(atPath: missing.entry.path) {
+                Button("跟随此路径并打开") {
+                    model.setFollowsPDFPath(true, for: missing.entry.id)
+                    if model.current?.entryID != missing.entry.id { model.openEntry(missing.entry) }
+                }
+            }
             Button("关闭", role: .cancel) {}
         } message: { missing in
             let detail = missing.contentMismatch
-                ? "找到的 PDF 与论文库记录的内容不同。请选择原文件。"
+                ? "此路径现在有另一份 PDF。如果是你反复覆盖保存的草稿，可以选择跟随此路径。"
                 : "《\(missing.entry.title)》仍保留在论文库。可以手动选择它的新位置。"
             Text(verbatim: "\(detail)\n上次位置 \(missing.entry.path)")
         }
@@ -302,6 +308,10 @@ private struct LibrarySidebar: View {
                 .disabled((!exists && entry.bookmark == nil) || model.classifying.contains(entry.id))
             Button("更改分类…") { editTopic(entry) }
             Button("重新关联文件…") { model.locate(entry) }
+            Toggle("跟随此路径（适合草稿）", isOn: Binding(
+                get: { entry.followsPath == true },
+                set: { model.setFollowsPDFPath($0, for: entry.id) }
+            ))
             Divider()
             Button("移除记录…", role: .destructive) { removeEntry(entry) }
         }
@@ -322,6 +332,16 @@ private struct ReaderWorkspace: View {
             if let paper = model.current {
                 paperHeader(paper)
                 Divider()
+                if let notice = model.fileRefreshNotice {
+                    HStack(spacing: 8) {
+                        Label(notice, systemImage: "exclamationmark.circle")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        Button("重新载入", action: model.reload).controlSize(.small)
+                    }
+                    .padding(.horizontal, 15).padding(.vertical, 6)
+                    Divider()
+                }
                 ReaderControls(addNote: { noteDraft = NoteDraft() })
                 Divider()
                 ReaderSplit(visible: model.showPanel, panelFraction: $panelFraction) {
@@ -375,6 +395,8 @@ private struct ReaderWorkspace: View {
             }
         }
         .onChange(of: model.current?.id) { _, _ in noteDraft = nil }
+        .onChange(of: model.current?.contentHash) { _, _ in noteDraft = nil }
+        .onChange(of: noteDraft != nil) { _, editing in model.setEditingAnnotation(editing) }
     }
 
     private var sidePanel: some View {
@@ -399,6 +421,10 @@ private struct ReaderWorkspace: View {
                 .background(secondarySurface, in: Capsule())
             Menu {
                 Button("重新载入 PDF") { model.reload() }
+                Toggle("跟随此路径（适合草稿）", isOn: Binding(
+                    get: { model.followsCurrentPDFPath },
+                    set: { model.setFollowsPDFPath($0, for: paper.entryID) }
+                ))
                 Button("对应 LaTeX 项目…") { openWriting(paper.url) }
                 Button("在 Finder 中显示") { model.revealCurrentFile() }
                 Button("导出带批注的 PDF…") { model.saveAnnotatedCopy() }
@@ -473,7 +499,7 @@ private struct PDFCanvas: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(model) }
 
     func makeNSView(context: Context) -> PDFView {
-        let view = PDFView()
+        let view = ZoomablePDFView()
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
         view.displaysPageBreaks = true
@@ -1091,6 +1117,7 @@ private struct ImportSheet: View {
     @EnvironmentObject private var model: ReaderModel
     @Environment(\.dismiss) private var dismiss
     @ViewState private var choice = ImportChoice.temporary
+    @ViewState private var followsPath = false
     let request: PendingImport
     let openWriting: (URL?) -> Void
 
@@ -1111,6 +1138,11 @@ private struct ImportSheet: View {
             Text(details).font(.system(size: 12)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(minHeight: 30, alignment: .topLeading)
+            Toggle("跟随此路径（适合草稿）", isOn: $followsPath)
+            if followsPath {
+                Text("把新 PDF 覆盖到此路径后，纸间也会自动刷新。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             HStack {
                 Button("写作工作区…") {
                     dismiss()
@@ -1118,7 +1150,7 @@ private struct ImportSheet: View {
                 }
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("打开论文") { model.importPaper(request.url, choice: choice) }
+                Button("打开论文") { model.importPaper(request.url, choice: choice, followsPath: followsPath) }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
             }
@@ -1252,7 +1284,7 @@ struct APISettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             Text("API 设置").font(.title2.weight(.semibold))
-            APICredentialFields(config: $config, key: $key)
+            APICredentialFields(config: $config, key: $key, listModels: model.availableAPIModels)
 
             Text("密钥保存在 macOS 钥匙串，退出后仍会保留。需要授权时，点「授权已保存的密钥」。在系统提示中选择「始终允许」，同一版本下次打开时可以继续使用。")
                 .font(.system(size: 12)).foregroundStyle(.secondary)

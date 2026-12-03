@@ -107,19 +107,19 @@ final class ReadingPositionTracker {
         }
     }
 
-    func open(entryID: UUID?, document: PDFDocument) -> ReadingPosition? {
+    func open(entryID: UUID?, document: PDFDocument, preserving position: ReadingPosition? = nil) -> ReadingPosition? {
         flush()
         stopObserving()
         view = nil
         self.document = document
         id = entryID
-        saved = entryID.flatMap { try? store.readingPosition(for: $0) }
-        needsRestoration = entryID != nil
+        saved = position ?? entryID.flatMap { try? store.readingPosition(for: $0) }
+        needsRestoration = entryID != nil || position != nil
         return saved
     }
 
     func attach(_ view: PDFView) {
-        guard id != nil, let document, view.document === document else { return }
+        guard id != nil || needsRestoration, let document, view.document === document else { return }
         if self.view !== view {
             flush()
             stopObserving()
@@ -156,6 +156,7 @@ final class ReadingPositionTracker {
             return
         }
 
+        guard id != nil else { return }
         saveTask?.cancel()
         saveTask = Task { [weak self] in
             do {

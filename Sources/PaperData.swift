@@ -34,7 +34,10 @@ struct PaperEntry: Codable, Identifiable, Equatable, Sendable {
     var bookmark: Data?
     var contentHash: Data?
     var fileLocator: PaperFileLocator?
+    var followsPath: Bool?
     private var verifiedFileState: PaperFileState?
+    private var canReuseFileState: Bool?
+    private var legacyMarksHash: Data?
 
     init(title: String, path: String, category: String = "未分类") {
         self.title = title
@@ -53,11 +56,13 @@ struct PaperEntry: Codable, Identifiable, Equatable, Sendable {
     }
 
     mutating func useVerifiedLocation(of file: Self) {
+        retainLegacyMarksHash(ifReplacingWith: file.contentHash)
         path = file.path
         bookmark = file.bookmark
         contentHash = file.contentHash
         fileLocator = file.fileLocator
         verifiedFileState = file.verifiedFileState
+        canReuseFileState = file.canReuseFileState
     }
 
     private mutating func updateLocation(_ location: URL, verified: PDFVerification, refreshBookmark: Bool) {
@@ -68,22 +73,31 @@ struct PaperEntry: Codable, Identifiable, Equatable, Sendable {
                 bookmark = nil
             }
         }
+        retainLegacyMarksHash(ifReplacingWith: verified.hash)
         path = location.path
         contentHash = verified.hash
         fileLocator = verified.locator
-        verifiedFileState = verified.canCacheState ? verified.state : nil
+        verifiedFileState = verified.state
+        canReuseFileState = verified.canCacheState
     }
 
+    private mutating func retainLegacyMarksHash(ifReplacingWith next: Data?) {
+        if legacyMarksHash == nil, let previous = contentHash, previous != next { legacyMarksHash = previous }
+    }
+
+    var usesLegacyMarks: Bool { legacyMarksHash == nil || legacyMarksHash == contentHash }
+
     func matchesFileIdentity(of other: Self) -> Bool {
-        guard let fileLocator, let otherLocator = other.fileLocator else { return false }
-        return fileLocator.isSameFile(as: otherLocator)
+        guard let fileLocator, let otherLocator = other.fileLocator,
+              let verifiedFileState, let otherState = other.verifiedFileState else { return false }
+        return fileLocator.isSameFile(as: otherLocator) && verifiedFileState.isSameFile(as: otherState, onSameVolume: true)
     }
 
     func lookupLocation() -> PaperLocationLookup {
         guard let contentHash else { return lookupLegacyLocation() }
 
         let knownLocation = url.resolvingSymlinksInPath()
-        if knownLocation.path == path, let verifiedFileState, let fileLocator,
+        if canReuseFileState != false, knownLocation.path == path, let verifiedFileState, let fileLocator,
            PaperFileState(at: knownLocation) == verifiedFileState,
            let currentLocator = PaperFileLocator(knownLocation), fileLocator.isSameFile(as: currentLocator),
            PaperFileState(at: knownLocation) == verifiedFileState {
@@ -92,11 +106,13 @@ struct PaperEntry: Codable, Identifiable, Equatable, Sendable {
 
         var visited = Set<String>()
         var mismatch = false
-        func checked(_ candidate: URL, stale: Bool = false) -> PaperLocationLookup? {
+        func checked(_ candidate: URL, stale: Bool = false, followsPath: Bool = false) -> PaperLocationLookup? {
             let location = candidate.resolvingSymlinksInPath()
             guard visited.insert(location.path).inserted, isUsableCandidate(location),
                   let verified = try? Self.verifyPDF(at: location) else { return nil }
-            guard verified.hash == contentHash else {
+            let sameIdentity = fileLocator.flatMap { old in verified.locator.map { old.isSameFile(as: $0) } } == true
+                && verifiedFileState?.isSameFile(as: verified.state, onSameVolume: true) == true
+            guard followsPath || sameIdentity || verified.hash == contentHash else {
                 mismatch = true
                 return nil
             }
@@ -106,6 +122,10 @@ struct PaperEntry: Codable, Identifiable, Equatable, Sendable {
             return .found(url: location, refreshed: refreshed == self ? nil : refreshed, fileState: verified.state)
         }
 
+        if followsPath == true {
+            // Path-following is an explicit choice for files rewritten by an editor using atomic saves.
+            return checked(knownLocation, followsPath: true) ?? .missing
+        }
         if let original = fileLocator?.resolve(from: knownLocation), let found = checked(original) {
             return found
         }
@@ -233,6 +253,11 @@ struct PaperFileState: Codable, Equatable, Sendable {
         var metadata = stat()
         guard lstat(url.path, &metadata) == 0 else { return nil }
         self.init(metadata)
+    }
+
+    func isSameFile(as other: Self, onSameVolume: Bool = false) -> Bool {
+        fileID == other.fileID && created.seconds > 0 && created == other.created
+            && (onSameVolume || device == other.device)
     }
 }
 
@@ -437,7 +462,13 @@ struct PaperStore {
         try read("Preferences.json", default: ReaderPreferences())
     }
 
-    func marks(for id: UUID, version: FileVersion) throws -> [PaperMark] {
+    func marks(for id: UUID, version: FileVersion, contentHash: Data? = nil,
+               allowsLegacy: Bool = true) throws -> [PaperMark] {
+        if let contentHash {
+            let revision: SavedMarks? = try read(marksRevisionPath(for: id, contentHash: contentHash), default: nil)
+            if let revision { return revision.marks }
+        }
+        guard allowsLegacy else { return [] }
         let saved: SavedMarks? = try read("Marks/" + id.uuidString + ".json", default: nil)
         guard saved?.version == version else { return [] }
         return saved?.marks ?? []
@@ -455,8 +486,9 @@ struct PaperStore {
         try write(value, to: "Preferences.json")
     }
 
-    func saveMarks(_ marks: [PaperMark], for id: UUID, version: FileVersion) throws {
-        try write(SavedMarks(version: version, marks: marks), to: "Marks/" + id.uuidString + ".json")
+    func saveMarks(_ marks: [PaperMark], for id: UUID, version: FileVersion, contentHash: Data? = nil) throws {
+        let path = contentHash.map { marksRevisionPath(for: id, contentHash: $0) } ?? "Marks/" + id.uuidString + ".json"
+        try write(SavedMarks(version: version, marks: marks), to: path)
     }
 
     func saveReadingPosition(_ position: ReadingPosition, for id: UUID) throws {
@@ -475,10 +507,17 @@ struct PaperStore {
     }
 
     func removeMarks(for id: UUID) throws {
-        let url = directory.appendingPathComponent("Marks/" + id.uuidString + ".json")
-        if FileManager.default.fileExists(atPath: url.path) {
-            try FileManager.default.removeItem(at: url)
+        for path in ["Marks/" + id.uuidString + ".json", "Marks/" + id.uuidString] {
+            let url = directory.appendingPathComponent(path)
+            if FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.removeItem(at: url)
+            }
         }
+    }
+
+    private func marksRevisionPath(for id: UUID, contentHash: Data) -> String {
+        let filename = contentHash.map { String(format: "%02x", $0) }.joined()
+        return "Marks/\(id.uuidString)/\(filename).json"
     }
 
     private func read<Value: Decodable>(_ path: String, default fallback: Value) throws -> Value {

@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CryptoKit
 import PDFKit
 import SwiftUI
 import Translation
@@ -13,12 +14,28 @@ enum ReaderPanel: String, CaseIterable, Identifiable {
 }
 
 struct OpenPaper {
-    let id = UUID()
+    let id: UUID
     let url: URL
     let title: String
     let entryID: UUID?
     let version: FileVersion
     let document: PDFDocument
+    let fileState: PaperFileState?
+    let contentHash: Data?
+    let followsPath: Bool
+
+    init(id: UUID = UUID(), url: URL, title: String, entryID: UUID?, version: FileVersion, document: PDFDocument,
+         fileState: PaperFileState? = nil, contentHash: Data? = nil, followsPath: Bool = false) {
+        self.id = id
+        self.url = url
+        self.title = title
+        self.entryID = entryID
+        self.version = version
+        self.document = document
+        self.fileState = fileState
+        self.contentHash = contentHash
+        self.followsPath = followsPath
+    }
 }
 
 struct ReaderNotice: Identifiable {
@@ -53,6 +70,7 @@ final class ReaderModel: ObservableObject {
     @Published private(set) var pageNumber = 0
     @Published private(set) var zoomPercent = 100
     @Published private(set) var searchStatus = ""
+    @Published private(set) var fileRefreshNotice: String?
     @Published private(set) var hasPDFSelection = false
     @Published var panel = ReaderPanel.translation {
         didSet {
@@ -79,8 +97,12 @@ final class ReaderModel: ObservableObject {
     private let api: PaperAPI
     private var translationChanges: AnyCancellable?
     private let readingPositions: ReadingPositionTracker
+    private var paperFileWatcher: PaperFileWatcher?
+    private var fileRefreshTask: Task<Void, Never>?
+    private var editingAnnotation = false
     private weak var pdfView: PDFView?
     private var annotationObjects: [UUID: [(PDFPage, PDFAnnotation)]] = [:]
+    private var temporaryRevisionMarks: [Data: [PaperMark]] = [:]
     private var searchMatches: [PDFSelection] = []
     private var searchIndex = 0
 
@@ -142,16 +164,18 @@ final class ReaderModel: ObservableObject {
         pendingImport = PendingImport(url: url.standardizedFileURL)
     }
 
-    func importPaper(_ url: URL, choice: ImportChoice) {
+    func importPaper(_ url: URL, choice: ImportChoice, followsPath: Bool = false) {
         pendingImport = nil
         do {
             let url = url.resolvingSymlinksInPath()
-            let initialState = choice == .temporary ? nil : PaperFileState(at: url)
-            let document = try readPDF(url)
+            let initialState = PaperFileState(at: url)
+            let (document, temporaryHash) = try readPDFSnapshot(url, includingHash: choice == .temporary)
             let version = try FileVersion(url: url)
             let title = titleFor(document, at: url)
             if choice == .temporary {
-                open(OpenPaper(url: url, title: title, entryID: nil, version: version, document: document))
+                try verifyPDFState(initialState, at: url)
+                open(OpenPaper(url: url, title: title, entryID: nil, version: version, document: document,
+                               fileState: initialState, contentHash: temporaryHash, followsPath: followsPath))
                 return
             }
 
@@ -161,8 +185,11 @@ final class ReaderModel: ObservableObject {
             try verifyPDFState(importedState, at: url)
             var saved = library
             let matches = saved.firstIndex { candidate in
+                if candidate.matchesFileIdentity(of: imported) || (candidate.followsPath == true && candidate.path == imported.path) {
+                    return true
+                }
                 if candidate.contentHash == imported.contentHash {
-                    return candidate.path == imported.path || candidate.matchesFileIdentity(of: imported)
+                    return candidate.path == imported.path
                 }
                 guard candidate.contentHash == nil,
                       case let .found(location, _, _) = candidate.lookupLocation() else { return false }
@@ -172,13 +199,16 @@ final class ReaderModel: ObservableObject {
             if let index = matches {
                 entry = saved[index]
                 entry.useVerifiedLocation(of: imported)
+                if followsPath { entry.followsPath = true }
                 saved[index] = entry
             } else {
                 entry = imported
+                if followsPath { entry.followsPath = true }
                 saved.append(entry)
             }
             if saved != library { try persistLibrary(saved) }
-            open(OpenPaper(url: url, title: entry.title, entryID: entry.id, version: version, document: document))
+            open(OpenPaper(url: url, title: entry.title, entryID: entry.id, version: version, document: document,
+                           fileState: importedState, contentHash: entry.contentHash))
             if choice == .classify { classify(entry) }
         } catch {
             showError(error, title: "无法导入 PDF")
@@ -241,20 +271,24 @@ final class ReaderModel: ObservableObject {
             try persistLibrary(saved)
             missingPaper = nil
             open(OpenPaper(url: url, title: saved[index].title, entryID: entry.id,
-                           version: version, document: document))
+                           version: version, document: document, fileState: verifiedState, contentHash: replacement.contentHash))
         } catch {
             showError(error, title: "无法关联 PDF")
         }
     }
 
     func removeEntry(_ id: UUID) {
+        let followedPath = library.first { $0.id == id }?.followsPath == true
         do {
             try persistLibrary(library.filter { $0.id != id })
             if let paper = current, paper.entryID == id {
                 _ = readingPositions.open(entryID: nil, document: paper.document)
                 let temporary = OpenPaper(url: paper.url, title: paper.title, entryID: nil,
-                                          version: paper.version, document: paper.document)
+                                          version: paper.version, document: paper.document,
+                                          fileState: paper.fileState, contentHash: paper.contentHash,
+                                          followsPath: followedPath)
                 current = temporary
+                watchOpenPaper(temporary)
                 explanation.open(documentID: temporary.id, entryID: nil)
             }
             try store.removeReadingPosition(for: id)
@@ -310,11 +344,37 @@ final class ReaderModel: ObservableObject {
     }
 
     func reload() {
-        guard let current else { return }
-        if let id = current.entryID, let entry = library.first(where: { $0.id == id }) {
-            openEntry(entry)
-        } else {
-            importPaper(current.url, choice: .temporary)
+        _ = refreshOpenPaper(automatic: false)
+    }
+
+    func setEditingAnnotation(_ editing: Bool) {
+        guard editing != editingAnnotation else { return }
+        editingAnnotation = editing
+        if editing { fileRefreshTask?.cancel() }
+        else { scheduleFileRefresh() }
+    }
+
+    var followsCurrentPDFPath: Bool {
+        guard let current else { return false }
+        if let id = current.entryID { return library.first { $0.id == id }?.followsPath == true }
+        return current.followsPath
+    }
+
+    func setFollowsPDFPath(_ enabled: Bool, for id: UUID?) {
+        do {
+            if let id {
+                guard let index = library.firstIndex(where: { $0.id == id }) else { return }
+                var entry = library[index]
+                entry.followsPath = enabled ? true : nil
+                try updateEntry(entry, at: index)
+            } else if let paper = current, paper.entryID == nil {
+                current = OpenPaper(id: paper.id, url: paper.url, title: paper.title, entryID: nil, version: paper.version,
+                                    document: paper.document, fileState: paper.fileState, contentHash: paper.contentHash,
+                                    followsPath: enabled)
+            }
+            if current?.entryID == id, !refreshOpenPaper(automatic: true) { scheduleFileRefresh() }
+        } catch {
+            showError(error, title: "无法更改 PDF 跟踪方式")
         }
     }
 
@@ -452,8 +512,13 @@ final class ReaderModel: ObservableObject {
     }
 
     func authorizeExplanationKey(for config: APIConfiguration?) throws {
-        _ = try translationSettings.requiredKey(config ?? preferences.api, allowingInteraction: true,
-                                                explanation: config != nil)
+        _ = try translationSettings.keyForEndpoint(config ?? preferences.api, allowingInteraction: true,
+                                                   explanation: config != nil)
+    }
+
+    func availableExplanationModels(_ config: APIConfiguration, key: String) async throws -> [String] {
+        let secret = try translationSettings.modelListingKey(config, draft: key, explanation: true)
+        return try await api.availableModels(config: config, key: secret)
     }
 
     func testExplanationAPI(config: APIConfiguration?, key: String) async throws -> String {
@@ -534,8 +599,7 @@ final class ReaderModel: ObservableObject {
     }
 
     private var currentContentHash: Data? {
-        guard let id = current?.entryID else { return nil }
-        return library.first { $0.id == id }?.contentHash
+        current?.contentHash
     }
 
     private func captureExplanationQuote(_ selection: PDFSelection?) {
@@ -722,29 +786,110 @@ final class ReaderModel: ObservableObject {
         try persistLibrary(updated)
     }
 
-    private func readLibraryPaper(_ entry: PaperEntry) throws -> OpenPaper? {
+    private func readLibraryPaper(_ entry: PaperEntry, refreshingID: UUID? = nil, automatic: Bool = false) throws -> OpenPaper? {
         switch entry.lookupLocation() {
         case .missing:
+            if automatic { throw changedPDFError }
             missingPaper = MissingPaper(entry: entry, contentMismatch: false)
             return nil
         case .contentMismatch:
-            missingPaper = MissingPaper(entry: entry, contentMismatch: true)
+            if automatic { fileRefreshNotice = "此路径出现了另一份 PDF，仍显示原文件。" }
+            else { missingPaper = MissingPaper(entry: entry, contentMismatch: true) }
             return nil
         case let .found(url, refreshed, fileState):
-            let document = try readPDF(url)
+            let (document, _) = try readPDFSnapshot(url, requiresEndMarker: automatic)
             let version = try FileVersion(url: url)
             try verifyPDFState(fileState, at: url)
             var updated = refreshed ?? entry
+            var openedState = fileState
             if entry.contentHash == nil {
                 let verified = try updated.rememberLocation(url)
                 if let fileState, verified != fileState { throw changedPDFError }
+                openedState = verified
             }
             if updated != entry, let index = library.firstIndex(where: { $0.id == entry.id }) {
                 do { try updateEntry(updated, at: index) }
                 catch { showError(error, title: "无法保存 PDF 的新位置") }
             }
             missingPaper = nil
-            return OpenPaper(url: url, title: entry.title, entryID: entry.id, version: version, document: document)
+            return OpenPaper(id: refreshingID ?? UUID(), url: url, title: entry.title, entryID: entry.id, version: version,
+                             document: document, fileState: openedState, contentHash: updated.contentHash)
+        }
+    }
+
+    private func watchOpenPaper(_ paper: OpenPaper) {
+        fileRefreshTask?.cancel()
+        paperFileWatcher = PaperFileWatcher(url: paper.url) { [weak self] in self?.scheduleFileRefresh() }
+        scheduleFileRefresh()
+    }
+
+    private func scheduleFileRefresh() {
+        guard !editingAnnotation, let paper = current else { return }
+        if PaperFileState(at: paper.url) == paper.fileState {
+            if fileRefreshNotice != nil { fileRefreshNotice = nil }
+            return
+        }
+        fileRefreshTask?.cancel()
+        fileRefreshTask = Task { [weak self] in
+            for attempt in 0..<4 {
+                do { try await Task.sleep(for: attempt == 0 ? .milliseconds(400) : .milliseconds(650)) }
+                catch { return }
+                guard let self, self.current?.document === paper.document else { return }
+                if self.refreshOpenPaper(automatic: true) { return }
+            }
+        }
+    }
+
+    @discardableResult
+    private func refreshOpenPaper(automatic: Bool) -> Bool {
+        guard !(automatic && editingAnnotation), let previous = current else { return true }
+        let observed = PaperFileState(at: previous.url)
+        if automatic && observed == previous.fileState {
+            fileRefreshNotice = nil
+            return true
+        }
+        do {
+            let next: OpenPaper
+            if let id = previous.entryID, let entry = library.first(where: { $0.id == id }) {
+                guard let restored = try readLibraryPaper(entry, refreshingID: previous.id, automatic: automatic) else { return true }
+                next = restored
+            } else {
+                guard let observed else {
+                    fileRefreshNotice = "PDF 暂不可读，仍显示上一次成功打开的版本。"
+                    return !automatic
+                }
+                let (document, hash) = try readPDFSnapshot(previous.url, includingHash: true, requiresEndMarker: automatic)
+                let version = try FileVersion(url: previous.url)
+                try verifyPDFState(observed, at: previous.url)
+                guard previous.followsPath || previous.fileState?.isSameFile(as: observed) == true || hash == previous.contentHash else {
+                    fileRefreshNotice = "此路径出现了另一份 PDF，仍显示原文件。"
+                    return true
+                }
+                next = OpenPaper(id: previous.id, url: previous.url, title: previous.title, entryID: nil, version: version,
+                                 document: document, fileState: observed, contentHash: hash, followsPath: previous.followsPath)
+            }
+            if let hash = previous.contentHash, hash == next.contentHash {
+                let relocated = OpenPaper(id: previous.id, url: next.url, title: next.title, entryID: next.entryID,
+                                          version: next.version, document: previous.document, fileState: next.fileState,
+                                          contentHash: hash, followsPath: next.followsPath)
+                current = relocated
+                fileRefreshNotice = nil
+                watchOpenPaper(relocated)
+                return true
+            }
+            if let hash = previous.contentHash, !marks.isEmpty {
+                if let id = previous.entryID {
+                    try? store.saveMarks(marks, for: id, version: previous.version, contentHash: hash)
+                } else {
+                    temporaryRevisionMarks[hash] = marks
+                }
+            }
+            open(next, preserveViewport: true)
+            return true
+        } catch {
+            if automatic { fileRefreshNotice = "PDF 正在更改或暂不可读，仍显示上一次成功打开的版本。" }
+            else { showError(error, title: "无法重新载入 PDF") }
+            return false
         }
     }
 
@@ -766,31 +911,47 @@ final class ReaderModel: ObservableObject {
 
     private func persistMarks(_ updated: [PaperMark]) throws {
         if let paper = current, let id = paper.entryID {
-            try store.saveMarks(updated, for: id, version: paper.version)
+            try store.saveMarks(updated, for: id, version: paper.version, contentHash: paper.contentHash)
         }
         marks = updated
     }
 
-    private func open(_ paper: OpenPaper) {
-        let position = readingPositions.open(entryID: paper.entryID, document: paper.document)
+    private func open(_ paper: OpenPaper, preserveViewport: Bool = false) {
+        let previousMarks = preserveViewport && current?.contentHash == paper.contentHash ? marks : nil
+        let viewport: ReadingPosition?
+        if preserveViewport, let view = pdfView, let scroll = view.documentView?.enclosingScrollView {
+            viewport = ReadingPosition(from: view, scrollView: scroll)
+        } else {
+            viewport = nil
+        }
+        if !preserveViewport { temporaryRevisionMarks.removeAll() }
+        let position = readingPositions.open(entryID: paper.entryID, document: paper.document, preserving: viewport)
         readerTranslation.resetSelection()
         hasPDFSelection = false
-        explanation.open(documentID: paper.id, entryID: paper.entryID)
+        if preserveViewport { explanation.setQuote(nil) }
+        else { explanation.open(documentID: paper.id, entryID: paper.entryID) }
         searchMatches = []
         searchStatus = ""
         pageNumber = position.map { max(0, min($0.pageIndex, paper.document.pageCount - 1)) + 1 } ?? 1
         annotationObjects = [:]
         annotationUndo = []
         marks = []
+        fileRefreshNotice = nil
         current = paper
-        if let id = paper.entryID {
+        if let previousMarks {
+            marks = previousMarks
+        } else if let id = paper.entryID {
             do {
-                marks = try store.marks(for: id, version: paper.version)
-                marks.forEach { draw($0, on: paper.document) }
+                let allowsLegacy = library.first { $0.id == id }?.usesLegacyMarks == true
+                marks = try store.marks(for: id, version: paper.version, contentHash: paper.contentHash, allowsLegacy: allowsLegacy)
             } catch {
                 showError(error, title: "无法读取已保存批注")
             }
+        } else if let hash = paper.contentHash {
+            marks = temporaryRevisionMarks[hash] ?? []
         }
+        marks.forEach { draw($0, on: paper.document) }
+        watchOpenPaper(paper)
     }
 
     private func showSearchMatch() {
@@ -801,11 +962,21 @@ final class ReaderModel: ObservableObject {
     }
 
     private func readPDF(_ url: URL) throws -> PDFDocument {
-        guard let document = PDFDocument(url: url), document.pageCount > 0 || document.isLocked else {
+        try readPDFSnapshot(url).0
+    }
+
+    private func readPDFSnapshot(_ url: URL, includingHash: Bool = false,
+                                 requiresEndMarker: Bool = false) throws -> (PDFDocument, Data?) {
+        // Keep this version's bytes independent of the file while an editor writes the next one.
+        let data = try Data(contentsOf: url)
+        if requiresEndMarker && data.suffix(65_536).range(of: Data("%%EOF".utf8)) == nil {
+            throw changedPDFError
+        }
+        guard let document = PDFDocument(data: data), document.pageCount > 0 || document.isLocked else {
             throw ReaderError.message("文件不可读、已被移动，或不是有效的 PDF。")
         }
         guard !document.isLocked else { throw ReaderError.message("此 PDF 有密码。请先解锁并保存一份副本。") }
-        return document
+        return (document, includingHash ? Data(SHA256.hash(data: data)) : nil)
     }
 
     private func titleFor(_ document: PDFDocument, at url: URL) -> String {
@@ -836,12 +1007,25 @@ fileprivate final class ReaderTranslationPreferences {
 
     func requiredKey(_ config: APIConfiguration, allowingInteraction: Bool = false, explanation: Bool = false) throws -> String {
         _ = try config.checkedModel()
+        return try keyForEndpoint(config, allowingInteraction: allowingInteraction, explanation: explanation)
+    }
+
+    func keyForEndpoint(_ config: APIConfiguration, allowingInteraction: Bool, explanation: Bool = false) throws -> String {
         let account = keychainAccount(try config.credentialAccount(), explanation: explanation)
         if let key = sessionKeys[account] { return key }
         guard let key = try credentials.key(for: account, allowingInteraction: allowingInteraction), !key.isEmpty else {
-            throw ReaderError.message("请先配置 API 地址、模型和密钥。")
+            throw ReaderError.message("请先填写 API 密钥。")
         }
         sessionKeys[account] = key
+        return key
+    }
+
+    func modelListingKey(_ config: APIConfiguration, draft: String, explanation: Bool = false) throws -> String {
+        let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = try typed.isEmpty ? keyForEndpoint(config, allowingInteraction: true, explanation: explanation) : typed
+        guard key.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw ReaderError.message("API 密钥应为一行。")
+        }
         return key
     }
 
@@ -1133,10 +1317,15 @@ final class PDFSelectionTranslator: ObservableObject {
 
     func authorizeSavedAPIKey(_ config: APIConfiguration) throws {
         let account = try config.credentialAccount()
-        _ = try settings.requiredKey(config, allowingInteraction: true)
+        _ = try settings.keyForEndpoint(config, allowingInteraction: true)
         if preferences.mode == .api, (try? preferences.api.credentialAccount()) == account {
             retranslate()
         }
+    }
+
+    func availableAPIModels(_ config: APIConfiguration, key: String) async throws -> [String] {
+        let secret = try settings.modelListingKey(config, draft: key)
+        return try await api.availableModels(config: config, key: secret)
     }
 
     func testAPI(_ config: APIConfiguration, key: String) async throws -> String {

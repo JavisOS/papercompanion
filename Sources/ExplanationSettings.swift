@@ -5,34 +5,166 @@ import UniformTypeIdentifiers
 struct APICredentialFields: View {
     @Binding var config: APIConfiguration
     @Binding var key: String
+    var listModels: (APIConfiguration, String) async throws -> [String]
+    @ViewState private var models: [String] = []
+    @ViewState private var query = ""
+    @ViewState private var listingTask: Task<Void, Never>?
+    @ViewState private var listingID: UUID?
+    @ViewState private var showModels = false
+    @ViewState private var modelError: String?
+
+    private var provider: Binding<APIProvider> {
+        Binding(get: { config.provider }, set: { value in
+            guard value != config.provider else { return }
+            config.provider = value
+            config.baseURL = ""
+            config.model = ""
+            key = ""
+        })
+    }
+
+    private var matchingModels: [String] {
+        let filter = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return filter.isEmpty ? models : models.filter { $0.localizedStandardContains(filter) }
+    }
 
     var body: some View {
         Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 10) {
             GridRow {
                 Text("接口类型").foregroundStyle(.secondary)
-                Picker("接口类型", selection: $config.provider) {
+                Picker("接口类型", selection: provider) {
                     ForEach(APIProvider.allCases) { provider in
                         Text(provider.title).tag(provider)
                     }
                 }
                 .labelsHidden()
             }
-            if config.provider.isRelay {
+            if config.provider.acceptsBaseURL {
                 GridRow {
-                    Text("中转地址").foregroundStyle(.secondary)
-                    TextField("https://api.example.com/v1", text: $config.baseURL)
+                    Text(config.provider.isRelay ? "中转地址" : "百炼工作空间地址").foregroundStyle(.secondary)
+                    TextField(config.provider.isRelay ? "https://api.example.com/v1" : "可选 · https://工作空间ID.cn-beijing.maas.aliyuncs.com",
+                              text: $config.baseURL)
                 }
-            }
-            GridRow {
-                Text("模型 ID").foregroundStyle(.secondary)
-                TextField("服务商提供的模型 ID", text: $config.model)
             }
             GridRow {
                 Text("API 密钥").foregroundStyle(.secondary)
                 SecureField("输入密钥，已有密钥可留空", text: $key)
             }
+            GridRow {
+                Text("模型 ID").foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    TextField("获取列表或手动输入", text: $config.model)
+                    if listingTask != nil { ProgressView().controlSize(.small) }
+                    Button(models.isEmpty ? "获取模型" : "选择模型") {
+                        if models.isEmpty { fetchModels() } else { showModels = true }
+                    }
+                    .disabled(listingTask != nil || (try? config.credentialAccount()) == nil)
+                    .help("从当前 API 获取此密钥所能看到的模型 ID")
+                    .popover(isPresented: $showModels, arrowEdge: .bottom) { modelPicker }
+                }
+            }
+            if let modelError {
+                GridRow {
+                    Text(modelError).font(.caption).foregroundStyle(.secondary)
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        .gridCellColumns(2)
+                }
+            }
         }
         .textFieldStyle(.roundedBorder)
+        .onChange(of: config.provider) { _, _ in resetModels() }
+        .onChange(of: config.baseURL) { _, _ in resetModels() }
+        .onChange(of: key) { _, _ in resetModels() }
+        .onDisappear(perform: resetModels)
+    }
+
+    private var modelPicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                TextField("搜索模型 ID", text: $query)
+                Button("刷新", systemImage: "arrow.clockwise", action: fetchModels)
+                    .labelStyle(.iconOnly).disabled(listingTask != nil)
+            }
+            if matchingModels.isEmpty {
+                Text("没有匹配的模型").font(.caption).foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(matchingModels, id: \.self) { id in
+                            Button {
+                                config.model = id
+                                modelError = nil
+                                showModels = false
+                            } label: {
+                                HStack {
+                                    Text(verbatim: id).lineLimit(1).truncationMode(.middle)
+                                    Spacer()
+                                    if config.model == id { Image(systemName: "checkmark") }
+                                }
+                                .padding(5).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain).help(id)
+                        }
+                    }
+                }
+                .frame(maxHeight: 240)
+            }
+        }
+        .padding(12).frame(width: 345)
+    }
+
+    private func fetchModels() {
+        guard listingTask == nil else { return }
+        let capturedConfig = config
+        let capturedKey = key
+        let operation = UUID()
+        listingID = operation
+        modelError = nil
+        listingTask = Task { @MainActor in
+            defer {
+                if listingID == operation {
+                    listingTask = nil
+                    listingID = nil
+                }
+            }
+            do {
+                let options = try await listModels(capturedConfig, capturedKey)
+                try Task.checkCancellation()
+                guard listingID == operation, config.provider == capturedConfig.provider,
+                      config.baseURL == capturedConfig.baseURL, key == capturedKey else { return }
+                models = options
+                if options.isEmpty {
+                    showModels = false
+                    modelError = "服务商未返回可选模型，可以手动输入模型 ID。"
+                } else if options.count == 1, config.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    config.model = options[0]
+                    showModels = false
+                } else {
+                    let current = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !current.isEmpty, !options.contains(current) {
+                        modelError = "当前模型不在服务商返回的列表中。可选一个模型，也可手动填写后测试。"
+                    }
+                    showModels = true
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard listingID == operation, config.provider == capturedConfig.provider,
+                      config.baseURL == capturedConfig.baseURL, key == capturedKey else { return }
+                showModels = false
+                modelError = error.localizedDescription
+            }
+        }
+    }
+
+    private func resetModels() {
+        listingTask?.cancel()
+        listingTask = nil
+        listingID = nil
+        models = []
+        query = ""
+        modelError = nil
+        showModels = false
     }
 }
 
@@ -60,7 +192,7 @@ struct ExplanationSettings: View {
                 Text("解释会使用翻译已配置的服务、模型和密钥。")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
-                APICredentialFields(config: $config, key: $key)
+                APICredentialFields(config: $config, key: $key, listModels: model.availableExplanationModels)
             }
             Divider()
             VStack(alignment: .leading, spacing: 7) {

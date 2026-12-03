@@ -453,7 +453,7 @@ private struct WritingPDFCanvas: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(model: model, translator: translator) }
 
     func makeNSView(context: Context) -> PDFView {
-        let view = PDFView()
+        let view = ZoomablePDFView()
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
         view.displaysPageBreaks = true

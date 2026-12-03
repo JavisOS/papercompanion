@@ -9,7 +9,7 @@ enum TranslationMode: String, CaseIterable, Identifiable, Codable {
 }
 
 enum APIProvider: String, CaseIterable, Identifiable, Codable {
-    case relayOpenAI, relayAnthropic, openAI, anthropic, deepSeek
+    case relayOpenAI, relayAnthropic, openAI, anthropic, deepSeek, doubao, kimi, qwen, glm, gemini
 
     var id: Self { self }
     var title: String {
@@ -19,11 +19,24 @@ enum APIProvider: String, CaseIterable, Identifiable, Codable {
         case .openAI: "OpenAI 官方"
         case .anthropic: "Anthropic 官方"
         case .deepSeek: "DeepSeek 官方"
+        case .doubao: "豆包 · 火山方舟"
+        case .kimi: "Kimi · 月之暗面"
+        case .qwen: "Qwen · 阿里云百炼"
+        case .glm: "GLM · 智谱开放平台"
+        case .gemini: "Gemini · Google AI Studio"
         }
     }
 
     var isRelay: Bool { self == .relayOpenAI || self == .relayAnthropic }
     var isAnthropic: Bool { self == .anthropic || self == .relayAnthropic }
+    var acceptsBaseURL: Bool { isRelay || self == .qwen }
+
+    var supportsExplanationWebSearch: Bool {
+        switch self {
+        case .relayOpenAI, .relayAnthropic, .openAI, .anthropic, .deepSeek: true
+        case .doubao, .kimi, .qwen, .glm, .gemini: false
+        }
+    }
 }
 
 struct APIConfiguration: Codable, Equatable {
@@ -36,6 +49,11 @@ struct APIConfiguration: Codable, Equatable {
         case .openAI: return URL(string: "https://api.openai.com/v1/chat/completions")!
         case .anthropic: return URL(string: "https://api.anthropic.com/v1/messages")!
         case .deepSeek: return URL(string: "https://api.deepseek.com/chat/completions")!
+        case .doubao: return URL(string: "https://ark.cn-beijing.volces.com/api/v3/chat/completions")!
+        case .kimi: return URL(string: "https://api.moonshot.cn/v1/chat/completions")!
+        case .qwen: return try qwenEndpoint()
+        case .glm: return URL(string: "https://open.bigmodel.cn/api/paas/v4/chat/completions")!
+        case .gemini: return URL(string: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")!
         case .relayOpenAI, .relayAnthropic: break
         }
 
@@ -59,6 +77,51 @@ struct APIConfiguration: Codable, Equatable {
             }
         }
         guard let url = parts.url else { throw ReaderError.message("中转地址格式无效。") }
+        return url
+    }
+
+    private func qwenEndpoint() throws -> URL {
+        let raw = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty { return URL(string: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions")! }
+        let invalidAddress = ReaderError.message("请输入百炼官方工作空间 HTTPS 地址。其他服务请选择中转商。")
+        guard var parts = URLComponents(string: raw), parts.scheme?.lowercased() == "https", let host = parts.host?.lowercased(),
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+              parts.port == nil || parts.port == 443 else { throw invalidAddress }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        let regions = ["cn-beijing", "ap-southeast-1", "cn-hongkong", "ap-northeast-1", "eu-central-1"]
+        let isWorkspace = labels.count == 5 && !labels[0].isEmpty && regions.contains(String(labels[1]))
+            && labels.suffix(3).joined(separator: ".") == "maas.aliyuncs.com"
+        let isRegionalHost = ["dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com"].contains(host)
+        guard isWorkspace || isRegionalHost else { throw invalidAddress }
+        while parts.path.hasSuffix("/") { parts.path.removeLast() }
+        guard ["", "/compatible-mode/v1", "/compatible-mode/v1/chat/completions", "/api/v1", "/api/v1/models"].contains(parts.path)
+        else { throw ReaderError.message("请使用百炼官方工作空间地址或官方兼容接口地址。") }
+        parts.scheme = "https"
+        parts.host = host
+        parts.port = nil
+        parts.path = "/compatible-mode/v1/chat/completions"
+        guard let url = parts.url else { throw invalidAddress }
+        return url
+    }
+
+    func modelListEndpoint() throws -> URL {
+        guard var parts = URLComponents(url: try endpoint(), resolvingAgainstBaseURL: false) else {
+            throw ReaderError.message("无法识别 API 的模型列表地址。")
+        }
+        switch provider {
+        case .qwen:
+            guard parts.host?.hasSuffix(".maas.aliyuncs.com") == true || parts.host == "dashscope-us.aliyuncs.com" else {
+                throw ReaderError.message("获取千问模型列表需要在设置中填写百炼工作空间地址，也可手动输入模型 ID。")
+            }
+            parts.path = "/api/v1/models"
+        case .gemini:
+            parts.path = "/v1beta/models"
+        default:
+            let suffix = provider.isAnthropic ? "/messages" : "/chat/completions"
+            guard parts.percentEncodedPath.hasSuffix(suffix) else { throw ReaderError.message("无法识别 API 的模型列表地址。") }
+            parts.percentEncodedPath = parts.percentEncodedPath.dropLast(suffix.count) + "/models"
+        }
+        guard let url = parts.url else { throw ReaderError.message("无法识别 API 的模型列表地址。") }
         return url
     }
 
@@ -241,6 +304,122 @@ struct PaperAPI {
             configuration.timeoutIntervalForRequest = 60
             configuration.timeoutIntervalForResource = 90
             self.session = URLSession(configuration: configuration, delegate: NoRedirect(), delegateQueue: nil)
+        }
+    }
+
+    func availableModels(config: APIConfiguration, key: String) async throws -> [String] {
+        guard !key.isEmpty else { throw ReaderError.message("请先填写 API 密钥。") }
+        let endpoint = try config.modelListEndpoint()
+        let provider = config.provider
+        let pageSize = 100
+        var models = Set<String>()
+        var seenCursors = Set<String>()
+        var query: [URLQueryItem] = []
+        for page in 1...25 {
+            try Task.checkCancellation()
+            if provider == .qwen {
+                query = [URLQueryItem(name: "page_no", value: String(page)),
+                         URLQueryItem(name: "page_size", value: String(pageSize)),
+                         URLQueryItem(name: "capabilities", value: "TG")]
+            }
+            let payload = try await modelListPayload(endpoint: endpoint, provider: provider, key: key, query: query)
+            let modelIDs = try Self.modelIDs(in: payload, provider: provider)
+            for id in modelIDs where !id.isEmpty && id.count <= 160
+                && id == id.trimmingCharacters(in: .whitespacesAndNewlines)
+                && id.rangeOfCharacter(from: .controlCharacters) == nil {
+                models.insert(id)
+            }
+
+            if provider == .qwen, let output = payload["output"] as? [String: Any],
+               let total = Self.tokenCount(output["total"]), total > page * pageSize {
+                continue
+            }
+            if provider == .gemini, let token = payload["nextPageToken"] as? String, !token.isEmpty {
+                guard token.utf8.count <= 8192, seenCursors.insert(token).inserted else { break }
+                query = [URLQueryItem(name: "pageToken", value: token)]
+                continue
+            }
+            if provider.isAnthropic, payload["has_more"] as? Bool == true {
+                guard let id = payload["last_id"] as? String ?? modelIDs.last, !id.isEmpty,
+                      id.utf8.count <= 8192, seenCursors.insert(id).inserted else { break }
+                query = [URLQueryItem(name: "after_id", value: id)]
+                continue
+            }
+            return models.sorted()
+        }
+        throw ReaderError.message("服务商返回的模型列表页数过多或分页异常。可以手动输入模型 ID。")
+    }
+
+    private func modelListPayload(
+        endpoint: URL, provider: APIProvider, key: String, query: [URLQueryItem]
+    ) async throws -> [String: Any] {
+        guard var parts = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
+            throw ReaderError.message("无法识别 API 的模型列表地址。")
+        }
+        parts.queryItems = query.isEmpty ? nil : query
+        guard let url = parts.url else { throw ReaderError.message("无法生成模型列表请求。") }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if provider == .gemini {
+            request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        } else if provider.isAnthropic {
+            request.setValue(key, forHTTPHeaderField: "x-api-key")
+            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        } else {
+            request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        }
+        let (data, reply): (Data, URLResponse)
+        do {
+            (data, reply) = try await session.data(for: request)
+        } catch {
+            try Task.checkCancellation()
+            throw ReaderError.message("无法连接 API 获取模型列表。请检查网络或手动输入模型 ID。")
+        }
+        guard let response = reply as? HTTPURLResponse else {
+            throw ReaderError.message("服务商没有返回有效的模型列表响应。可以手动输入模型 ID。")
+        }
+        switch response.statusCode {
+        case 200..<300: break
+        case 300..<400: throw ReaderError.message("模型列表接口返回了跳转。请使用服务商提供的最终 HTTPS 地址。")
+        case 401, 403: throw ReaderError.message("API 拒绝读取模型列表。请检查密钥或模型列表权限，也可手动输入模型 ID。")
+        case 404, 405, 501: throw ReaderError.message("此接口未提供可用的模型列表。可以手动输入模型 ID。")
+        case 429: throw ReaderError.message("获取模型列表达到速率限制。请稍后再试。")
+        default: throw ReaderError.message("服务商暂时无法返回模型列表。可以手动输入模型 ID。")
+        }
+        guard let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              payload["error"] == nil || payload["error"] is NSNull else {
+            throw ReaderError.message("服务商的模型列表无法读取。可以手动输入模型 ID。")
+        }
+        return payload
+    }
+
+    private static func modelIDs(in payload: [String: Any], provider: APIProvider) throws -> [String] {
+        let invalidList = ReaderError.message("服务商的模型列表格式不兼容。可以手动输入模型 ID。")
+        switch provider {
+        case .gemini:
+            guard let entries = payload["models"] as? [[String: Any]] else { throw invalidList }
+            return entries.compactMap { entry in
+                guard let name = entry["name"] as? String, name.hasPrefix("models/"),
+                      let methods = entry["supportedGenerationMethods"] as? [String], methods.contains("generateContent")
+                else { return nil }
+                return String(name.dropFirst("models/".count))
+            }
+        case .qwen:
+            guard let output = payload["output"] as? [String: Any], let entries = output["models"] as? [[String: Any]]
+            else { throw invalidList }
+            return entries.compactMap { $0["model"] as? String }
+        case .doubao:
+            guard let entries = payload["data"] as? [[String: Any]] else { throw invalidList }
+            return entries.compactMap { entry in
+                if let domain = entry["domain"] as? String, !domain.isEmpty, domain != "LLM", domain != "VLM" { return nil }
+                if let modalities = entry["modalities"] as? [String: Any],
+                   let output = modalities["output_modalities"] as? [String], !output.isEmpty, !output.contains("text") { return nil }
+                return entry["id"] as? String
+            }
+        default:
+            guard let entries = payload["data"] as? [[String: Any]] else { throw invalidList }
+            return entries.compactMap { $0["id"] as? String }
         }
     }
 
@@ -468,6 +647,9 @@ struct PaperAPI {
         instructions: String, messages: [ChatMessage], config: APIConfiguration, key: String, webSearch: Bool = false
     ) async throws -> ExplanationAPIResult {
         let model = try config.checkedModel()
+        if webSearch, !config.provider.supportsExplanationWebSearch {
+            throw ReaderError.message("纸间暂未接入此 API 类型的联网搜索。可关闭联网后重试。")
+        }
         if !webSearch, ExplanationWebAPI.isSearchOnlyModel(model) {
             throw ReaderError.message("当前模型只能联网回答。请开启联网搜索，或在 API 设置里换一个模型。")
         }
