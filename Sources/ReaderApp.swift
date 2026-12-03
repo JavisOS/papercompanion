@@ -51,6 +51,9 @@ struct PaperCompanionApp: App {
                 }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
             }
+            CommandGroup(replacing: .help) {
+                Button("纸间帮助") { openWindow(id: "help") }
+            }
             CommandMenu("阅读") {
                 Button("放大 PDF") { model.zoomIn() }
                     .keyboardShortcut("+")
@@ -76,6 +79,12 @@ struct PaperCompanionApp: App {
                 .onAppear { lifecycle.writing = writing }
         }
         .defaultSize(width: 1350, height: 850)
+        .windowResizability(.contentMinSize)
+
+        Window("纸间帮助", id: "help") {
+            PaperHelpView()
+        }
+        .defaultSize(width: 820, height: 600)
         .windowResizability(.contentMinSize)
     }
 

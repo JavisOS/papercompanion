@@ -68,6 +68,7 @@ if [[ "$result" != 0 ]]; then exit "$result"; fi
 xcrun lipo -create "$stage/PaperCompanion.arm64" "$stage/PaperCompanion.x86_64" -output "$bundle/Contents/MacOS/PaperCompanion"
 cp "$project/Info.plist" "$bundle/Contents/Info.plist"
 cp "$project/Resources/PaperCompanion.icns" "$project/THIRD-PARTY-NOTICES.txt" "$resources/"
+ditto "$project/Resources/Help" "$resources/Help"
 cp "$project/LICENSE" "$resources/LICENSE.txt"
 cp "$project/Vendor/SwiftMath/LICENSE" "$resources/SwiftMath-LICENSE.txt"
 embed_sparkle "$sparkle" "$bundle"

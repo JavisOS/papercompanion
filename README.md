@@ -11,6 +11,8 @@
 - 官方发布版从 1.6.0 起可以在「纸间」菜单中选择「检查更新…」，发现新版本后直接安装。菜单中的「自动检查更新」控制后台检查。
 - 发布包使用临时应用签名（ad hoc），尚未通过 Apple 公证。应用内更新由 Sparkle 单独验证更新清单和 ZIP 的签名。若系统拦截手动下载的应用，可核对下载来源和发布说明中的 SHA‑256，也可在本机从源码构建。
 
+在顶部菜单栏打开「帮助 → 纸间帮助」，可以离线查阅操作指南，也可以搜「钥匙串」「缩放」或「编译日志」。[帮助文档](Resources/Help)
+
 ## 阅读论文
 
 - 打开文字可选中的 PDF，选中英语段落，右侧会显示翻译。扫描件需要先添加 OCR 文本层。
@@ -77,7 +79,7 @@ xcrun swiftc -module-cache-path "$test_directory/module-cache" \
 2. 将 [Sparkle 2.10.1](https://github.com/sparkle-project/Sparkle/releases/tag/2.10.1) 的完整发行包解压到本机，再运行下方命令。脚本会生成 `appcast.xml`，核对签名并输出 ZIP 的 SHA‑256。
 
    ```bash
-   scripts/prepare-update.sh ./Sparkle-2.10.1 ./PaperCompanion-2.4.0-macOS.zip ./release-artifacts
+   scripts/prepare-update.sh ./Sparkle-2.10.1 ./PaperCompanion-2.4.1-macOS.zip ./release-artifacts
    ```
 
 3. 创建相同版本标签的 GitHub Release 草稿，附上原 ZIP、`appcast.xml` 和含 SHA‑256 的发布说明。确认附件齐全后再正式发布为最新稳定版本。应用会从最新 Release 读取 `appcast.xml`。
