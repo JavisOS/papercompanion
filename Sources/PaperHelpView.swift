@@ -58,7 +58,7 @@ struct PaperHelpView: View {
 }
 
 private enum PaperHelpTopic: String, CaseIterable, Identifiable {
-    case start, reading, api, explain, writing, troubleshooting
+    case start, reading, api, explain, vocabulary, writing, troubleshooting
 
     var id: Self { self }
 
@@ -68,6 +68,7 @@ private enum PaperHelpTopic: String, CaseIterable, Identifiable {
         case .reading: "阅读 PDF"
         case .api: "翻译和 API 设置"
         case .explain: "用 AI 解释论文"
+        case .vocabulary: "学词汇与复习"
         case .writing: "编辑 LaTeX"
         case .troubleshooting: "常见问题"
         }
@@ -79,6 +80,7 @@ private enum PaperHelpTopic: String, CaseIterable, Identifiable {
         case .reading: "doc.text"
         case .api: "character.bubble"
         case .explain: "bubble.left.and.text.bubble.right"
+        case .vocabulary: "book.closed"
         case .writing: "chevron.left.forwardslash.chevron.right"
         case .troubleshooting: "questionmark.circle"
         }

@@ -6,11 +6,12 @@ import UniformTypeIdentifiers
 
 struct WritingWorkspaceView: View {
     private enum Pane: Hashable {
-        case source, translation
+        case source, translation, vocabulary
     }
 
     @ObservedObject var model: WritingWorkspaceModel
     @ObservedObject var translation: PDFSelectionTranslator
+    let book: VocabularyBook
     @ViewState private var pane = Pane.source
     @ViewState private var expandedFolders: Set<URL> = []
     @ViewState private var settingsVisible = false
@@ -38,6 +39,7 @@ struct WritingWorkspaceView: View {
         .navigationTitle(model.projectFolder?.lastPathComponent ?? "写作工作区")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                VocabularyBookButton()
                 Button("打开 LaTeX 项目…", systemImage: "folder") { model.pickProject() }
                     .help("打开项目文件夹或主 .tex 文件")
                 Button("保存源码", systemImage: "externaldrive.badge.checkmark", action: saveSources)
@@ -82,12 +84,18 @@ struct WritingWorkspaceView: View {
             pane = .source
             showLog = false
         }
-        .onChange(of: model.document) { _, _ in translation.resetSelection() }
+        .onChange(of: model.document, initial: true) { _, document in
+            translation.resetSelection()
+            translation.vocabulary.open(document)
+        }
         .onChange(of: model.sourceJump) { _, jump in
             if jump != nil { pane = .source }
         }
         .onChange(of: model.selectedFile) { _, _ in revealSelectedFile() }
-        .onDisappear { translation.resetSelection() }
+        .onDisappear {
+            translation.resetSelection()
+            translation.vocabulary.cancel()
+        }
     }
 
     private var workspace: some View {
@@ -126,12 +134,13 @@ struct WritingWorkspaceView: View {
                         Picker("右侧面板", selection: $pane) {
                             Text("LaTeX").tag(Pane.source)
                             Text("翻译").tag(Pane.translation)
+                            Text("词汇").tag(Pane.vocabulary)
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        .frame(width: 154)
+                        .frame(width: 222)
                         Spacer()
-                        if pane == .translation {
+                        if pane != .source {
                             Button("API 设置", systemImage: "gearshape") { settingsVisible = true }
                                 .labelStyle(.iconOnly)
                                 .buttonStyle(.borderless)
@@ -152,6 +161,13 @@ struct WritingWorkspaceView: View {
                             )
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                             .background(.windowBackground)
+                        } else if pane == .vocabulary {
+                            VocabularyPane(discovery: translation.vocabulary, book: book,
+                                           configuration: translation.preferences.api,
+                                           source: model.document == nil ? nil : model.projectFolder?.lastPathComponent,
+                                           openSettings: { settingsVisible = true })
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                                .background(.windowBackground)
                         }
                     }
                 }
@@ -493,9 +509,13 @@ private struct WritingPDFCanvas: NSViewRepresentable {
         }
 
         func observe(_ view: PDFView) {
+            translator?.vocabulary.attach(view)
             selectionObserver = NotificationCenter.default.addObserver(forName: .PDFViewSelectionChanged, object: view, queue: .main) { [weak self, weak view] _ in
                 Task { @MainActor in
-                    if let view { self?.translateSelection(in: view) }
+                    if let view {
+                        self?.translator?.vocabulary.selectionChanged(in: view)
+                        self?.translateSelection(in: view)
+                    }
                 }
             }
             monitor = ControlClickMonitor(view: view) { [weak self, weak view] point in

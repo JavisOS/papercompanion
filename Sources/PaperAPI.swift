@@ -638,7 +638,7 @@ struct PaperAPI {
         return encoder
     }
 
-    private func complete(instructions: String, text: String, config: APIConfiguration, key: String) async throws -> String {
+    func complete(instructions: String, text: String, config: APIConfiguration, key: String) async throws -> String {
         try await completeWithUsage(instructions: instructions, messages: [ChatMessage(role: "user", content: text)],
                                     config: config, key: key).text
     }

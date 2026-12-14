@@ -55,6 +55,9 @@ struct PaperCompanionApp: App {
                 Button("纸间帮助") { openWindow(id: "help") }
             }
             CommandMenu("阅读") {
+                Button("打开单词本") { openWindow(id: "vocabulary") }
+                    .keyboardShortcut("l", modifiers: [.command, .shift])
+                Divider()
                 Button("放大 PDF") { model.zoomIn() }
                     .keyboardShortcut("+")
                     .disabled(model.current == nil)
@@ -74,11 +77,18 @@ struct PaperCompanionApp: App {
         }
 
         Window("写作工作区", id: "writing") {
-            WritingWorkspaceView(model: writing, translation: model.writingTranslation)
+            WritingWorkspaceView(model: writing, translation: model.writingTranslation, book: model.vocabularyBook)
                 .frame(minWidth: 930, minHeight: 510)
                 .onAppear { lifecycle.writing = writing }
         }
         .defaultSize(width: 1350, height: 850)
+        .windowResizability(.contentMinSize)
+
+        Window("单词本", id: "vocabulary") {
+            VocabularyBookView(book: model.vocabularyBook)
+                .frame(minWidth: 680, minHeight: 500)
+        }
+        .defaultSize(width: 860, height: 630)
         .windowResizability(.contentMinSize)
 
         Window("纸间帮助", id: "help") {
@@ -146,6 +156,7 @@ private struct ReaderRoot: View {
                     .help("打开本机 PDF（⌘O）")
             }
             ToolbarItemGroup(placement: .primaryAction) {
+                VocabularyBookButton()
                 Button {
                     openWriting(nil)
                 } label: {
@@ -694,8 +705,8 @@ private struct SidePanel: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(maxWidth: 255)
-                Spacer()
+                .frame(maxWidth: 330)
+                Spacer(minLength: 0)
             }
             .padding(12)
             Divider()
@@ -708,6 +719,10 @@ private struct SidePanel: View {
                 case .explanation:
                     ExplanationPane(model: model, chat: model.explanation, openSettings: openExplanationSettings,
                                     insertNote: insertNote)
+                case .vocabulary:
+                    VocabularyPane(discovery: model.readerTranslation.vocabulary, book: model.vocabularyBook,
+                                   configuration: model.preferences.api, source: model.current?.title,
+                                   openSettings: openSettings)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -1300,7 +1315,7 @@ struct APISettings: View {
 
             Text("密钥保存在 macOS 钥匙串，退出后仍会保留。需要授权时，点「授权已保存的密钥」。在系统提示中选择「始终允许」，同一版本下次打开时可以继续使用。")
                 .font(.system(size: 12)).foregroundStyle(.secondary)
-            Text("API 翻译发送选区，自动分类发送标题和开头的文字片段。")
+            Text("API 翻译发送选区，自动分类发送标题和开头的文字片段。手动识别词汇时，会发送正文摘录或选区。")
                 .font(.system(size: 12)).foregroundStyle(.secondary)
             if !result.isEmpty {
                 Text(result).font(.system(size: 12))

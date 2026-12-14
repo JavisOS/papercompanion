@@ -10,6 +10,7 @@ enum ReaderPanel: String, CaseIterable, Identifiable {
     case translation = "翻译"
     case notes = "批注"
     case explanation = "解释"
+    case vocabulary = "词汇"
     var id: Self { self }
 }
 
@@ -75,10 +76,12 @@ final class ReaderModel: ObservableObject {
     @Published var panel = ReaderPanel.translation {
         didSet {
             guard panel != oldValue else { return }
-            if panel == .explanation {
+            if panel == .vocabulary {
+                readerTranslation.resetSelection()
+            } else if panel == .explanation {
                 readerTranslation.resetSelection()
                 captureExplanationQuote(pdfView?.currentSelection)
-            } else if oldValue == .explanation, panel == .translation {
+            } else if oldValue == .explanation || oldValue == .vocabulary, panel == .translation {
                 _ = readerTranslation.changeSelection(pdfView?.currentSelection)
             }
         }
@@ -92,6 +95,7 @@ final class ReaderModel: ObservableObject {
     let store: PaperStore
     let readerTranslation: PDFSelectionTranslator
     let writingTranslation: PDFSelectionTranslator
+    let vocabularyBook: VocabularyBook
     let explanation: ExplanationModel
     private let translationSettings: ReaderTranslationPreferences
     private let api: PaperAPI
@@ -113,6 +117,7 @@ final class ReaderModel: ObservableObject {
         let settings = ReaderTranslationPreferences((try? loaded.get()) ?? ReaderPreferences(),
                                                     store: store, credentials: credentials)
         translationSettings = settings
+        vocabularyBook = VocabularyBook(directory: store.directory)
         readerTranslation = PDFSelectionTranslator(settings: settings, api: api)
         writingTranslation = PDFSelectionTranslator(settings: settings, api: api)
         explanation = ExplanationModel(store: store, api: api,
@@ -403,6 +408,7 @@ final class ReaderModel: ObservableObject {
     func attach(_ view: PDFView) {
         guard view.document === current?.document else { return }
         pdfView = view
+        readerTranslation.vocabulary.attach(view)
         readingPositions.attach(view)
         refreshPDFState(from: view)
     }
@@ -459,6 +465,8 @@ final class ReaderModel: ObservableObject {
         guard let current, view.document === current.document else { return }
         let selected = !(view.currentSelection?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if hasPDFSelection != selected { hasPDFSelection = selected }
+        readerTranslation.vocabulary.selectionChanged(in: view)
+        if panel == .vocabulary { return }
         if panel == .explanation {
             captureExplanationQuote(view.currentSelection)
             return
@@ -942,6 +950,7 @@ final class ReaderModel: ObservableObject {
         marks = []
         fileRefreshNotice = nil
         current = paper
+        readerTranslation.vocabulary.open(paper.document)
         if let previousMarks {
             marks = previousMarks
         } else if let id = paper.entryID {
@@ -1051,6 +1060,7 @@ fileprivate final class ReaderTranslationPreferences {
 
 @MainActor
 final class PDFSelectionTranslator: ObservableObject {
+    let vocabulary: VocabularyDiscovery
     @Published private(set) var selectionText = ""
     @Published private(set) var sourceBlocks: [PDFSelectionLayout.Block] = []
     @Published private(set) var translationBlocks: [PDFSelectionLayout.Block] = []
@@ -1074,6 +1084,10 @@ final class PDFSelectionTranslator: ObservableObject {
         self.settings = settings
         self.api = api
         preferences = settings.value
+        vocabulary = VocabularyDiscovery(api: api) {
+            let config = settings.value.api
+            return (config, try settings.requiredKey(config))
+        }
         preferenceChanges = settings.$value.dropFirst().sink { [weak self] updated in
             guard let self else { return }
             let engineChanged = self.preferences.mode != updated.mode || self.preferences.api != updated.api
