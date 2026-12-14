@@ -67,6 +67,9 @@ struct VocabularyPane: View {
             .id(section)
         }
         .id(discovery.resultID)
+        .task(id: discovery.documentID) {
+            await discovery.prepareIndex()
+        }
         .onChange(of: discovery.resultID, initial: true) { _, _ in
             section = .latest
             newOnly = discovery.rounds.last?.selection != true
@@ -81,7 +84,7 @@ struct VocabularyPane: View {
             }
             Button("取消", role: .cancel) {}
         } message: { _ in
-            Text("将删除本文各轮识别结果，下一次从头识别。单词本和复习进度会保留。")
+            Text("将删除本文的识别结果和正文进度。下次识别会从头开始，并重新消耗 API 额度。单词本和复习进度会保留。")
         }
     }
 
@@ -98,6 +101,9 @@ struct VocabularyPane: View {
 
     private var controls: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if !discovery.historyUnavailable {
+                coverage
+            }
             if discovery.busy {
                 HStack {
                     ProgressView().controlSize(.small)
@@ -118,16 +124,83 @@ struct VocabularyPane: View {
                     VStack(alignment: .leading, spacing: 6) { actions }
                 }
             }
-            Text("每次点击调用一次翻译 API。发送最多 12,000 字符的正文摘录及相关已识别英文词，或仅发送选区。每轮结果保存在本机。")
+            Text("点击识别才调用翻译 API，每次一次。正文每轮最多 12,000 字符，附带相关历史英文词条。单查选区不计入正文进度。")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
 
+    private func pageLabel(_ pages: [Int]) -> String {
+        var parts: [String] = []
+        var remaining = pages[...]
+        while let first = remaining.popFirst() {
+            var last = first
+            while let next = remaining.first, next - 1 == last {
+                last = next
+                remaining = remaining.dropFirst()
+            }
+            parts.append(last == first ? "\(first)" : "\(first)–\(last)")
+        }
+        return "第 " + parts.joined(separator: "、") + " 页"
+    }
+
+    @ViewBuilder private var coverage: some View {
+        if let progress = discovery.progress {
+            if progress.total == 0 {
+                Label("没有提取到可识别的英文正文。可选中文字单独识别，扫描件请先做 OCR。", systemImage: "doc.text.magnifyingglass")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("正文识别进度").fontWeight(.medium)
+                        Spacer()
+                        Text("\(progress.completed) / \(progress.total) 段 · \(progress.completed * 100 / progress.total)%")
+                            .monospacedDigit()
+                    }
+                    .font(.callout)
+                    ProgressView(value: Double(progress.completed), total: Double(progress.total))
+                        .tint(progress.isComplete ? .green : Color.accentColor)
+                        .accessibilityLabel("正文识别进度")
+                    if progress.isComplete {
+                        Label("可识别的正文已全部处理，不会重复发送。", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    } else if let next = progress.next {
+                        let prefix = discovery.busy ? "本批正文" : (next.retry ? "待重试" : "下一批")
+                        Text("\(prefix) · \(pageLabel(next.pages.keys.sorted())) · \(next.characterCount) 字符")
+                            .foregroundStyle(.secondary)
+                        if next.retry {
+                            Text("上次回复被截断，这部分仍未完成。点击重试会再次消耗 API 额度。")
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    if progress.skippedPages > 0 {
+                        Text("有 \(progress.skippedPages) 页未提取到英文正文，未计入进度。")
+                            .foregroundStyle(.secondary)
+                    }
+                    if progress.restoredLegacy {
+                        Text("进度包含按旧版取样规则还原的正文。").foregroundStyle(.secondary)
+                    } else if discovery.hasLegacyRounds, case .project = discovery.scope {
+                        Text("旧版未记录初稿内容，进度从新版开始计算。").foregroundStyle(.secondary)
+                    }
+                }
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+                .help("按 PDF 可提取的英文正文分段统计。完整收到回复才算完成，重复句子只处理一次。进度不代表模型找到了所有值得学的词。")
+            }
+        } else if discovery.pageCount > 0 {
+            Text("正在本机整理正文 · \(discovery.scannedPages) / \(discovery.pageCount) 页")
+                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            ProgressView(value: Double(discovery.scannedPages), total: Double(discovery.pageCount))
+        }
+    }
+
     @ViewBuilder private var actions: some View {
-        Button(discovery.rounds.isEmpty ? "识别本文词汇" : "继续发现新词") { discovery.identify(selectionOnly: false) }
-            .buttonStyle(.borderedProminent)
-            .help("轮换 PDF 正文摘录，并排除本文已经识别过的英文词汇")
+        if let next = discovery.progress?.next {
+            let title = next.retry ? "重试未完成的正文" : (discovery.rounds.contains { !$0.selection } ? "继续发现新词" : "识别本文词汇")
+            Button(title) { discovery.identify(selectionOnly: false) }
+                .buttonStyle(.borderedProminent)
+                .help("只处理这一批正文，已完成的句子会跳过")
+        }
         Button("只识别选区") { discovery.identify(selectionOnly: true) }
             .disabled(!discovery.hasSelection)
             .help("先在 PDF 中选中英文，只将选区发给翻译 API")
@@ -205,7 +278,8 @@ struct VocabularyPane: View {
     }
 
     private func usageDetails(_ round: VocabularyRound, prefix: String = "") -> some View {
-        let source = round.selection ? "选区" : "正文"
+        let page = round.sourcePages.flatMap { $0.isEmpty ? nil : " · " + pageLabel($0) } ?? ""
+        let source = (round.selection ? "选区" : "正文") + page
         return VStack(alignment: .leading, spacing: 3) {
             if let count = round.excludedTermCount {
                 let history = count == 0 ? "未附带历史词条" : "附带 \(count.formatted()) 个历史词条"

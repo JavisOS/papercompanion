@@ -1,114 +1,184 @@
+import CryptoKit
 import Foundation
 import PDFKit
 
-extension VocabularyExtraction {
-    private static let pageLimit = 12
+/// Paragraphs are the visible unit of progress. Sentence fingerprints let a long
+/// paragraph span requests and keep unchanged prose covered when a draft reflows.
+struct VocabularyIndex {
+    struct Batch {
+        var pages: [Int: String] = [:]
+        var sourceIDs: [String] = []
+        var characterCount = 0
+        let retry: Bool
+    }
 
-    /// Use the saved number of successful whole-document requests, not selection lookups.
-    /// Cover the paper in evenly spaced groups, rotating excerpts on each pass.
+    struct Progress {
+        let completed: Int
+        let total: Int
+        let skippedPages: Int
+        let next: Batch?
+        let restoredLegacy: Bool
+        var isComplete: Bool { total > 0 && completed == total }
+    }
+
+    private struct Piece {
+        let id: String
+        let text: String
+
+        init(_ text: String) {
+            self.text = text
+            self.id = VocabularyIndex.fingerprint(text)
+        }
+    }
+
+    private struct Paragraph {
+        let page: Int
+        let pieces: [Piece]
+    }
+
+    private let paragraphs: [Paragraph]
+    private let skippedPages: Int
+    private let legacy: Set<String>
+
+    private static func fingerprint(_ text: String) -> String {
+        Data(SHA256.hash(data: Data(text.utf8))).base64EncodedString()
+    }
+
+    /// PDFKit objects stay on the main actor. Yield between pages so a long
+    /// local scan can be interrupted without making any network requests.
     @MainActor
-    static func sample(_ document: PDFDocument, round: Int = 0) async throws -> [Int: String] {
-        try Task.checkCancellation()
-        let total = document.pageCount
-        let groups = max(1, (total + pageLimit - 1) / pageLimit)
-        let round = max(round, 0)
-        let group = round % groups
-        var pages: [Int: [String]] = [:]
-        // A group may consist only of figures, scans or references. Try a bounded
-        // number of alternatives locally before giving up, never sending empty text.
-        for offset in 0..<min(groups, 3) {
-            for index in pageIndices(total: total, group: (group + offset) % groups, groups: groups) {
-                await Task.yield()
-                try Task.checkCancellation()
-                let sentences = autoreleasepool { bodySentences(document.page(at: index)) }
-                if !sentences.isEmpty { pages[index + 1] = sentences }
+    static func build(_ document: PDFDocument, legacyRounds: [Int] = [],
+                      onPage: (Int) -> Void = { _ in }) async throws -> VocabularyIndex {
+        let count = document.pageCount
+        var paragraphs: [Paragraph] = []
+        var skipped = 0
+        var oldPages: [Int: [String]] = [:]
+        var legacySpelling: [String: String] = [:]
+        for index in 0..<count {
+            try Task.checkCancellation()
+            let start = paragraphs.count
+            autoreleasepool {
+                guard let page = document.page(at: index), (1...30_000).contains(page.numberOfCharacters),
+                      let selection = page.selection(for: page.bounds(for: .cropBox)) else { return }
+                let joins = lineBreakJoins(in: page.string ?? "")
+                for block in PDFSelectionLayout(selection: selection).blocks {
+                    guard case .prose(let text) = block else { continue }
+                    if text.range(of: #"(?i)^(?:\d+\.?\s+)?(?:references|bibliography|works cited)\b"#,
+                                  options: .regularExpression) != nil { break }
+                    let sentences = VocabularyExtraction.sentencesIn(text).filter(isBodySentence)
+                    if !legacyRounds.isEmpty {
+                        let previous = sentences.filter { $0.count <= 400 }
+                        if !previous.isEmpty { oldPages[index + 1, default: []] += previous }
+                    }
+                    let pieces = sentences.flatMap { sentence -> [String] in
+                        guard sentence.contains("-"), !joins.isEmpty else { return splitLongSentence(sentence) }
+                        var corrected = sentence
+                        for (split, joined) in joins where corrected.contains(split) {
+                            corrected = corrected.replacingOccurrences(of: "\\b\(split)\\b", with: joined, options: .regularExpression)
+                        }
+                        if !legacyRounds.isEmpty, corrected != sentence { legacySpelling[sentence] = corrected }
+                        return splitLongSentence(corrected)
+                    }.map(Piece.init)
+                    if !pieces.isEmpty { paragraphs.append(Paragraph(page: index + 1, pieces: pieces)) }
+                }
             }
-            if !pages.isEmpty { break }
+            if paragraphs.count == start { skipped += 1 }
+            onPage(index + 1)
+            await Task.yield()
         }
         try Task.checkCancellation()
-        guard !pages.isEmpty else {
-            throw ReaderError.message("抽取的页面中没有可学习的英文正文。可直接选中英文识别，扫描件请先做 OCR 文字识别。")
-        }
+        let legacy = VocabularyLegacy.coveredSentences(pages: oldPages, pageCount: count,
+                                                       completedRounds: legacyRounds)
+        var oldIDs = Set(legacy.map(fingerprint))
+        for (old, new) in legacySpelling where legacy.contains(old) { oldIDs.insert(fingerprint(new)) }
+        return VocabularyIndex(paragraphs: paragraphs, skippedPages: skipped, legacy: oldIDs)
+    }
 
-        // Keep quotas stable when a later excerpt is shorter. This makes each
-        // page's consecutive chunks disjoint, even after restarting the app.
-        let pass = round / groups
-        // On slides or other pages with a single sentence, rotate the pages
-        // themselves once the first pass has covered the document.
-        if pass > 0, pages.count > 1, pages.values.allSatisfy({ $0.count == 1 }) {
-            for (index, page) in pages.keys.sorted().enumerated() where index % 2 != pass % 2 {
-                pages.removeValue(forKey: page)
+    func progress(covered: Set<String>, truncated: [[String]], includeLegacy: Bool) -> Progress {
+        let done = includeLegacy ? covered.union(legacy) : covered
+        var completed = 0
+        // Keep incomplete requests behind unvisited passages. Each manual retry
+        // uses at most half the earlier number of sentences, down to one.
+        var retries: [String: Int] = [:]
+        for ids in truncated {
+            for id in ids where !done.contains(id) {
+                retries[id] = max(1, ids.count / 2)
             }
         }
-        var result: [Int: String] = [:]
-        var remaining = characterLimit
-        let sizes = pages.mapValues { $0.reduce(-1) { $0 + 1 + $1.count } }
-        for (page, size) in sizes.sorted(by: { ($0.value, $0.key) < ($1.value, $1.key) }) {
-            let quota = min(size, remaining / (pages.count - result.count))
-            remaining -= quota
-            if let sentences = pages[page] {
-                result[page] = excerpt(sentences, quota: quota, pass: pass)
+        var hasNew = false
+        for paragraph in paragraphs {
+            if paragraph.pieces.allSatisfy({ done.contains($0.id) }) {
+                completed += 1
+            } else if !hasNew {
+                hasNew = paragraph.pieces.contains { !done.contains($0.id) && retries[$0.id] == nil }
             }
+        }
+        let batch = completed == paragraphs.count ? nil : nextBatch(done: done, retries: retries, retry: !hasNew)
+        return Progress(completed: completed, total: paragraphs.count, skippedPages: skippedPages,
+                        next: batch, restoredLegacy: includeLegacy && !legacy.isEmpty)
+    }
+
+    private func nextBatch(done: Set<String>, retries: [String: Int], retry: Bool) -> Batch {
+        var batch = Batch(retry: retry)
+        var included = Set<String>()
+        var limit = Int.max
+        for paragraph in paragraphs {
+            let page = paragraph.page
+            var pieces: [Piece] = []
+            for piece in paragraph.pieces where !done.contains(piece.id) && (retries[piece.id] != nil) == retry {
+                if included.insert(piece.id).inserted { pieces.append(piece) }
+            }
+            guard !pieces.isEmpty else { continue }
+            if batch.pages[page] == nil, batch.pages.count >= 12 { break }
+            // Prefer intact paragraphs, splitting only a paragraph that would
+            // not fit even in an empty request, or a previously truncated reply.
+            let size = pieces.reduce(0) { $0 + $1.text.count + 1 } - (batch.pages[page] == nil ? 1 : 0)
+            if !batch.sourceIDs.isEmpty, batch.characterCount + size > VocabularyExtraction.characterLimit { break }
+            for piece in pieces {
+                if let smaller = retries[piece.id] { limit = min(limit, smaller) }
+                let separator = batch.pages[page] == nil ? "" : "\n"
+                let length = separator.count + piece.text.count
+                guard batch.sourceIDs.count < limit,
+                      batch.characterCount + length <= VocabularyExtraction.characterLimit else { return batch }
+                batch.pages[page, default: ""] += separator + piece.text
+                batch.characterCount += length
+                batch.sourceIDs.append(piece.id)
+            }
+        }
+        return batch
+    }
+
+    // Only join an apparent discretionary hyphen if PDFKit reports a real
+    // line break and the same page also prints the intact spelling.
+    private static func lineBreakJoins(in text: String) -> [String: String] {
+        guard let regex = try? NSRegularExpression(pattern: #"\b([a-zA-Z]{2,})[-‐]\h*\R\h*([a-zA-Z]{2,})\b"#) else { return [:] }
+        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        guard !matches.isEmpty else { return [:] }
+        let words = Set(text.split { !$0.isLetter })
+        var result: [String: String] = [:]
+        for match in matches {
+            guard let left = Range(match.range(at: 1), in: text), let right = Range(match.range(at: 2), in: text) else { continue }
+            let joined = String(text[left]) + text[right]
+            if words.contains(Substring(joined)) { result["\(text[left])-\(text[right])"] = joined }
         }
         return result
     }
 
-    /// First group includes both ends. Interleave the other pages by their rank
-    /// among unvisited pages, without constructing a list of every page in a PDF.
-    private static func pageIndices(total: Int, group: Int, groups: Int) -> [Int] {
-        if total <= pageLimit { return Array(0..<total) }
-        let anchors = (0..<pageLimit).map { $0 * (total - 1) / (pageLimit - 1) }
-        if group == 0 { return anchors }
-        return stride(from: group - 1, to: total - pageLimit, by: groups - 1).map { rank in
-            var index = rank
-            for anchor in anchors {
-                if anchor > index { break }
-                index += 1
-            }
-            return index
+    private static func splitLongSentence(_ text: String) -> [String] {
+        var rest = text[...]
+        var output: [String] = []
+        while rest.count > 1_200 {
+            let prefix = rest.prefix(1_200)
+            let end = prefix.lastIndex(of: " ") ?? prefix.endIndex
+            output.append(String(rest[..<end]))
+            rest = rest[end...].drop(while: \.isWhitespace)
         }
-    }
-
-    private static func excerpt(_ sentences: [String], quota: Int, pass: Int) -> String {
-        var chunks: [String] = []
-        var current = ""
-        for sentence in sentences {
-            if !current.isEmpty && current.count + 1 + sentence.count > quota {
-                chunks.append(current)
-                current = ""
-            }
-            if !current.isEmpty { current += "\n" }
-            current += sentence
-        }
-        chunks.append(current)
-        if chunks.count == 1 && pass > 0 && sentences.count > 1 {
-            // Even a short paper can have multiple interesting phrases in a
-            // paragraph. Revisit alternate halves instead of resending all of it.
-            let middle = sentences.count / 2
-            let half = pass.isMultiple(of: 2) ? sentences[..<middle] : sentences[middle...]
-            return half.joined(separator: "\n")
-        }
-        return chunks[pass % chunks.count]
-    }
-
-    @MainActor
-    private static func bodySentences(_ page: PDFPage?) -> [String] {
-        guard let page, (1...30_000).contains(page.numberOfCharacters),
-              let selection = page.selection(for: page.bounds(for: .cropBox)) else { return [] }
-        // Use the same column order, equation and gutter filtering as translation.
-        let blocks = PDFSelectionLayout(selection: selection).blocks
-        var candidates: [String] = []
-        for block in blocks {
-            guard case .prose(let text) = block else { continue }
-            if text.range(of: #"(?i)^(?:\d+\.?\s+)?(?:references|bibliography|works cited)\b"#,
-                          options: .regularExpression) != nil { break }
-            candidates += sentencesIn(text).filter(isBodySentence)
-        }
-        return candidates
+        if !rest.isEmpty { output.append(String(rest)) }
+        return output
     }
 
     private static func isBodySentence(_ sentence: String) -> Bool {
-        guard (24...400).contains(sentence.count),
+        guard sentence.count >= 24,
               sentence.range(of: #"(?i)@|https?://|\b(?:doi|arxiv):|^\[\d+\]|^.{0,30},\s*[A-Z]\."#,
                              options: .regularExpression) == nil else { return false }
         let words = sentence.split { !$0.isASCII || !$0.isLetter }

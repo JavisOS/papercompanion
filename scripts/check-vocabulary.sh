@@ -5,8 +5,9 @@ cd "$(dirname "$0")/.."
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/papercompanion-check.XXXXXX")"
 trap 'rm -rf -- "$scratch"' EXIT
 common=(Sources/VocabularyBook.swift)
-for unit in book extraction sampling discovery history; do
+for unit in book legacy extraction sampling discovery history; do
     case "$unit" in
+        legacy) common+=(Sources/VocabularyLegacy.swift) ;;
         extraction) common+=(Sources/{VocabularyExtraction,VocabularySampling,PDFSelectionLayout,PaperAPI,ExplanationWebAPI,ExplanationData,PaperData,ReadingPosition}.swift) ;;
         discovery) common+=(Sources/{VocabularyDiscovery,VocabularyHistory}.swift) ;;
     esac

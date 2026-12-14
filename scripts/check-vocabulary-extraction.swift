@@ -68,7 +68,7 @@ private final class VocabularyFixture: URLProtocol {
             precondition(!prompt.contains("thus") && !prompt.contains("private"))
             output = ["content": [["type": "text", "text": #"[{"term":"thus","meaning":"因此","page":"8"}]"#]]]
         } else {
-            precondition(pages.count == 12 && pages[1]?.contains("account for") == true)
+            precondition(pages.count == 1 && pages[1]?.contains("account for") == true)
             let reply = """
                 ```json
                 [
@@ -109,9 +109,12 @@ private final class VocabularyFixture: URLProtocol {
 struct CheckVocabularyExtraction {
     @MainActor
     static func main() async throws {
-        let pages = try await VocabularyExtraction.sample(makePDF())
-        precondition(pages.count == 12 && pages[1] != nil && pages[23] != nil)
-        precondition((10_000...12_000).contains(pages.values.reduce(0) { $0 + $1.count }))
+        let index = try await VocabularyIndex.build(makePDF())
+        let batch = index.progress(covered: [], truncated: [], includeLegacy: false).next!
+        let pages = batch.pages
+        // The same sentence is printed throughout all 23 pages. Pay for it once.
+        precondition(pages == [1: "We account for confounding factors in the analysis of variance."])
+        precondition(index.progress(covered: Set(batch.sourceIDs), truncated: [], includeLegacy: false).isComplete)
         precondition(!pages.values.contains { $0.contains("055") || $0.contains("footnote") || $0.contains("bibliography") })
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [VocabularyFixture.self]
@@ -174,10 +177,9 @@ struct CheckVocabularyExtraction {
                                                          configuration: service, key: "fixture", api: api, selection: true)
             preconditionFailure("Oversized input was sent")
         } catch is ReaderError {}
-        do {
-            _ = try await VocabularyExtraction.sample(PDFDocument())
-            preconditionFailure("Accepted an empty PDF")
-        } catch is ReaderError {}
+        let emptyPDF = try await VocabularyIndex.build(PDFDocument())
+        let blank = emptyPDF.progress(covered: [], truncated: [], includeLegacy: false)
+        precondition(!blank.isComplete && blank.next == nil && blank.total == 0)
         for output in ["oops", #"{"term":"thus"}"#, #"[{"term":"thus","meaning":"thus","page":8}]"#,
                        #"[{"term":"thus","meaning":"因此","page":1}]"#, String(repeating: "a", count: 65_000)] {
             do {

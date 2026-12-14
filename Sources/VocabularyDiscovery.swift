@@ -17,7 +17,13 @@ final class VocabularyDiscovery: ObservableObject {
     private let directory: URL?
     private var history: VocabularyHistory?
     private var pending: [VocabularyScope: (VocabularyHistory, [VocabularyRound])] = [:]
-    var wholeRounds: Int { rounds.lazy.filter { !$0.selection }.count }
+    @Published private(set) var documentID = UUID()
+    @Published private(set) var progress: VocabularyIndex.Progress?
+    @Published private(set) var scannedPages = 0
+    private var index: VocabularyIndex?
+    private var indexing: Task<Void, Never>?
+    var pageCount: Int { document?.pageCount ?? 0 }
+    var hasLegacyRounds: Bool { rounds.contains { !$0.selection && $0.sourceIDs == nil } }
 
     private weak var document: PDFDocument?
     private weak var view: PDFView?
@@ -32,13 +38,17 @@ final class VocabularyDiscovery: ObservableObject {
         self.credential = credential
     }
 
-    deinit { request?.cancel() }
+    deinit {
+        request?.cancel()
+        indexing?.cancel()
+    }
 
     func open(_ newDocument: PDFDocument?, scope: VocabularyScope? = nil) {
         guard document !== newDocument || newDocument == nil || self.scope != scope else { return }
         cancel()
         document = newDocument
         hasSelection = false
+        invalidateIndex()
         if needsSave, let previous = self.scope, let history {
             pending[previous] = (history, rounds)
         }
@@ -58,6 +68,7 @@ final class VocabularyDiscovery: ObservableObject {
 
     func reloadHistory() {
         guard !busy, !needsSave else { return }
+        if historyUnavailable { invalidateIndex() }
         do {
             display(try history?.load() ?? [])
             historyUnavailable = false
@@ -80,6 +91,64 @@ final class VocabularyDiscovery: ObservableObject {
         terms = latest + earlier.filter { !updated.contains(VocabularyBook.key($0.term)) }
         rounds = items
         resultID = items.last?.id
+        updateProgress()
+    }
+
+    private func invalidateIndex() {
+        indexing?.cancel()
+        indexing = nil
+        index = nil
+        progress = nil
+        scannedPages = 0
+        documentID = UUID()
+    }
+
+    /// Invoked when the vocabulary pane is visible. No credential or API access.
+    func prepareIndex() async {
+        guard !historyUnavailable, index == nil, let document else { return }
+        if let indexing {
+            await indexing.value
+            return
+        }
+        let id = documentID
+        var legacyRounds: [Int] = []
+        // Only a PDF backed by the same content hash can reproduce old samples.
+        // A project's main file path does not identify the old PDF revision.
+        if case .pdf = scope {
+            for (number, item) in rounds.filter({ !$0.selection }).enumerated()
+                where item.sourceIDs == nil && !item.truncated {
+                legacyRounds.append(number)
+            }
+        }
+        let task = Task { @MainActor [weak self] in
+            defer { if self?.documentID == id { self?.indexing = nil } }
+            do {
+                let built = try await VocabularyIndex.build(document, legacyRounds: legacyRounds) { page in
+                    if self?.documentID == id { self?.scannedPages = page }
+                }
+                guard let self, documentID == id, !Task.isCancelled else { return }
+                index = built
+                updateProgress()
+            } catch is CancellationError {
+                return
+            } catch {
+                if self?.documentID == id { self?.errorMessage = error.localizedDescription }
+            }
+        }
+        indexing = task
+        await task.value
+    }
+
+    private func updateProgress() {
+        guard let index else { return }
+        var covered = Set<String>()
+        var truncated: [[String]] = []
+        for round in rounds where !round.selection {
+            guard let ids = round.sourceIDs else { continue }
+            if round.truncated { truncated.append(ids) }
+            else { covered.formUnion(ids) }
+        }
+        progress = index.progress(covered: covered, truncated: truncated, includeLegacy: hasLegacyRounds)
     }
 
     func saveHistory() {
@@ -125,37 +194,51 @@ final class VocabularyDiscovery: ObservableObject {
 
     func identify(selectionOnly: Bool) {
         guard !busy, !historyUnavailable, !needsSave, let document else { return }
+        if !selectionOnly, progress == nil {
+            busy = true
+            request = Task { [weak self] in
+                await self?.prepareIndex()
+                guard let self, !Task.isCancelled, self.document === document else { return }
+                busy = false
+                request = nil
+                if progress != nil { submit(document, selectionOnly: false) }
+            }
+        } else {
+            submit(document, selectionOnly: selectionOnly)
+        }
+    }
+
+    private func submit(_ document: PDFDocument, selectionOnly: Bool) {
+        let batch = selectionOnly ? nil : progress?.next
+        // Check at the request boundary as well as in the UI, before reading the key.
+        guard selectionOnly || batch != nil else { return }
         errorMessage = nil
         let config: APIConfiguration
         let key: String
-        let selected: [Int: String]?
+        let pages: [Int: String]
         do {
             try history?.checkUnchanged()
-            selected = selectionOnly ? try selectedPages(in: document) : nil
+            pages = try batch?.pages ?? selectedPages(in: document)
             (config, key) = try credential()
         } catch {
             errorMessage = error.localizedDescription
             return
         }
-        let round = wholeRounds
         let exclusions = selectionOnly ? [] : terms.map(\.term)
         busy = true
         request = Task { [weak self, api] in
             do {
-                try Task.checkCancellation()
-                let pages: [Int: String]
-                if let selected { pages = selected }
-                else { pages = try await VocabularyExtraction.sample(document, round: round) }
                 try Task.checkCancellation()
                 let result = try await VocabularyExtraction.discover(
                     pages: pages, configuration: config, key: key, api: api, selection: selectionOnly, excluding: exclusions
                 )
                 try Task.checkCancellation()
                 guard let self, self.document === document else { return }
-                // Empty and repeat-only responses also advance the sampling cursor.
+                // A valid empty result still covers the passages sent to the model.
                 let item = VocabularyRound(id: UUID(), date: Date(), selection: selectionOnly,
                                            truncated: result.truncated, words: result.words,
-                                           usage: result.usage, excludedTermCount: result.excludedTermCount)
+                                           usage: result.usage, excludedTermCount: result.excludedTermCount,
+                                           sourceIDs: batch?.sourceIDs, sourcePages: pages.keys.sorted())
                 display(rounds + [item])
                 saveHistory()
             } catch {

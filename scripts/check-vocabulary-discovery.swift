@@ -2,7 +2,7 @@ import AppKit
 import CoreText
 import PDFKit
 
-/// Capture the actual request body sent by PaperAPI. The two pending requests complete only by cancellation.
+/// Capture actual API request bodies. Pending requests can finish only by cancellation.
 private final class DiscoveryFixture: URLProtocol {
     private static let lock = NSLock()
     private static var requests: [[Int: String]] = []
@@ -31,12 +31,14 @@ private final class DiscoveryFixture: URLProtocol {
             output = #"[{"term":"mitigate","meaning":"缓解","page":2},{"term":"account for","meaning":"解释","page":1}]"#
         case 2:
             output = #"[{"term":"Account for","meaning":"考虑到","page":1}]"#
-        case 3: output = "malformed response"
-        case 4, 5: return
-        case 6: output = #"[{"term":"replicate","meaning":"复现","page":1}]"#
+        case 3, 8: output = "malformed response"
+        case 4, 5, 6: return
+        case 7, 10: output = #"[{"term":"replicate","meaning":"复现","page":1}]"#
+        case 9: output = #"[{"term":"researchers","meaning":"研究者","page":1},{"term":"replicate""#
         default: preconditionFailure("Unexpected API request")
         }
-        let data = try! JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": output]]]])
+        let choice: [String: Any] = ["message": ["content": output], "finish_reason": number == 9 ? "length" : "stop"]
+        let data = try! JSONSerialization.data(withJSONObject: ["choices": [choice]])
         let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)
@@ -80,12 +82,19 @@ struct CheckVocabularyDiscovery {
         let lines = ["Our confidential results account for several unexpected trends.",
                      "We mitigate publication bias by using blinded review."]
         let paper = makePDF(lines)
-        let draft = makePDF(["Other researchers can replicate this experiment using our code."])
+        let draftLine = "Other researchers can replicate this experiment using our code."
+        let draft = makePDF([draftLine])
+        let pending = makePDF(["We validate the findings in an independent study."])
+        defer { withExtendedLifetime((paper, draft, pending)) {} }
         let view = PDFView(frame: CGRect(x: 0, y: 0, width: 610, height: 750))
         view.document = paper
         discovery.open(paper)
         discovery.attach(view)
+        await discovery.prepareIndex()
+        precondition(discovery.progress?.completed == 0 && discovery.progress?.total == 2)
+        precondition(credentialReads == 0 && DiscoveryFixture.pages.isEmpty)
         discovery.identify(selectionOnly: true)
+        try await wait { !discovery.busy }
         precondition(discovery.errorMessage != nil && !discovery.busy && credentialReads == 0)
 
         let first = paper.page(at: 0)!
@@ -97,6 +106,7 @@ struct CheckVocabularyDiscovery {
         try await Task.sleep(for: .milliseconds(100))
         precondition(discovery.hasSelection && credentialReads == 0 && DiscoveryFixture.pages.isEmpty)
         discovery.identify(selectionOnly: true)
+        try await wait { !discovery.busy }
         precondition(discovery.errorMessage == "Missing fixture key" && !discovery.busy && DiscoveryFixture.pages.isEmpty)
 
         authorized = true
@@ -106,6 +116,13 @@ struct CheckVocabularyDiscovery {
         precondition(credentialReads == 2 && DiscoveryFixture.pages == [[1: lines[0], 2: lines[1]]])
         let firstResult = discovery.resultID
         precondition(firstResult != nil && discovery.terms.map(\.term) == ["mitigate", "account for"])
+        precondition(discovery.progress?.isComplete == true && discovery.progress?.completed == 2)
+        precondition(discovery.progress?.next == nil)
+        precondition(discovery.rounds.first?.sourceIDs?.count == 2)
+        // A completed paper must not ask for credentials or submit the same text again.
+        discovery.identify(selectionOnly: false)
+        try await wait { !discovery.busy }
+        precondition(credentialReads == 2 && DiscoveryFixture.pages.count == 1 && discovery.resultID == firstResult)
 
         // A later selection must not expand or change the material already authorized.
         discovery.identify(selectionOnly: true)
@@ -115,6 +132,8 @@ struct CheckVocabularyDiscovery {
         precondition(DiscoveryFixture.pages[1] == [1: "account for"])
         precondition(discovery.errorMessage == nil && discovery.resultID != firstResult)
         precondition(discovery.terms.map(\.meaning) == ["考虑到", "缓解"])
+        precondition(discovery.progress?.isComplete == true && discovery.rounds.last?.selection == true)
+        precondition((discovery.rounds.last?.sourceIDs ?? []).isEmpty)
         let kept = discovery.terms
         let keptID = discovery.resultID
 
@@ -134,21 +153,72 @@ struct CheckVocabularyDiscovery {
         discovery.cancel()
         try await wait { DiscoveryFixture.cancellations == baseline + 1 }
         precondition(!discovery.busy && discovery.errorMessage == nil && discovery.terms == kept)
+        precondition(discovery.progress?.isComplete == true)
+
+        // An explicit cancellation and switching away from an in-flight paper must not mark it done.
+        discovery.open(pending)
         discovery.identify(selectionOnly: false)
         try await wait { DiscoveryFixture.pages.count == 5 }
+        discovery.cancel()
+        try await wait { DiscoveryFixture.cancellations == baseline + 2 }
+        precondition(discovery.rounds.isEmpty && discovery.progress?.completed == 0)
+        discovery.identify(selectionOnly: false)
+        try await wait { DiscoveryFixture.pages.count == 6 }
+        precondition(DiscoveryFixture.pages[4] == DiscoveryFixture.pages[5])
         discovery.open(draft)
         precondition(discovery.terms.isEmpty && discovery.resultID == nil && !discovery.busy && !discovery.hasSelection)
         discovery.identify(selectionOnly: true) // Stale view still displays the previous paper.
+        try await wait { !discovery.busy }
         precondition(discovery.errorMessage != nil && !discovery.busy)
         view.document = draft
         discovery.attach(view)
-        try await wait { DiscoveryFixture.cancellations == baseline + 2 }
-        precondition(DiscoveryFixture.pages.count == 5)
+        try await wait { DiscoveryFixture.cancellations == baseline + 3 }
+        await discovery.prepareIndex()
+        precondition(DiscoveryFixture.pages.count == 6 && discovery.progress?.total == 1)
+
+        // Looking up a selection in an unfinished paper must not advance the full-text cursor.
+        let draftPage = draft.page(at: 0)!
+        view.currentSelection = draftPage.selection(for: (draftPage.string! as NSString).range(of: "replicate"))
+        discovery.selectionChanged(in: view)
+        discovery.identify(selectionOnly: true)
+        try await wait { !discovery.busy }
+        precondition(DiscoveryFixture.pages[6] == [1: "replicate"] && discovery.progress?.completed == 0)
+        precondition(discovery.terms.map(\.term) == ["replicate"] && discovery.errorMessage == nil)
+
+        // An invalid result leaves the passage pending. A partial result can retain words,
+        // but must neither mark the passage complete nor retry it without a click.
         discovery.identify(selectionOnly: false)
         try await wait { !discovery.busy }
-        precondition(discovery.terms.map(\.term) == ["replicate"] && discovery.errorMessage == nil)
+        precondition(discovery.errorMessage != nil && discovery.rounds.count == 1)
+        precondition(discovery.progress?.completed == 0 && DiscoveryFixture.pages[7] == [1: draftLine])
+        discovery.identify(selectionOnly: false)
+        try await wait { !discovery.busy }
+        precondition(discovery.rounds.last?.truncated == true && discovery.rounds.last?.words.first?.term == "researchers")
+        precondition(discovery.progress?.completed == 0 && discovery.progress?.isComplete == false)
+        precondition(discovery.progress?.next?.retry == true)
+        await discovery.prepareIndex()
+        precondition(DiscoveryFixture.pages.count == 9)
+        discovery.identify(selectionOnly: false)
+        try await wait { !discovery.busy }
+        precondition(DiscoveryFixture.pages[8] == [1: draftLine] && DiscoveryFixture.pages[9] == [1: draftLine])
+        precondition(discovery.progress?.isComplete == true && discovery.rounds.count == 3)
+        precondition(discovery.errorMessage == nil && discovery.terms.count == 2)
+        let reads = credentialReads
+        discovery.identify(selectionOnly: false)
+        try await wait { !discovery.busy }
+        precondition(credentialReads == reads && DiscoveryFixture.pages.count == 10)
+
+        // A document without eligible prose is not a completed scan.
+        let empty = makePDF(["123"])
+        view.document = empty
+        discovery.open(empty)
+        await discovery.prepareIndex()
+        precondition(discovery.progress?.total == 0 && discovery.progress?.isComplete == false)
+        discovery.identify(selectionOnly: false)
+        try await wait { !discovery.busy }
+        precondition(credentialReads == reads && DiscoveryFixture.pages.count == 10 && discovery.rounds.isEmpty)
         discovery.open(nil)
-        precondition(discovery.terms.isEmpty && DiscoveryFixture.pages.count == 6)
+        precondition(discovery.terms.isEmpty && discovery.progress == nil && DiscoveryFixture.pages.count == 10)
         print("Vocabulary discovery checks passed.")
     }
 

@@ -32,6 +32,10 @@ struct VocabularyRound: Identifiable, Codable {
     // A missing count identifies a pre-2.6.1 record. Zero means no history was sent.
     let usage: ExplanationTokenUsage?
     let excludedTermCount: Int?
+    // Only fingerprints and page numbers are retained, never a copy of the request text.
+    // A nil sourceIDs field on a whole-paper request identifies an older sampling round.
+    let sourceIDs: [String]?
+    let sourcePages: [Int]?
 }
 
 /// Separate from Vocabulary.json: clearing a paper's suggestions never resets study progress.
