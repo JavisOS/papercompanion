@@ -950,7 +950,7 @@ final class ReaderModel: ObservableObject {
         marks = []
         fileRefreshNotice = nil
         current = paper
-        readerTranslation.vocabulary.open(paper.document)
+        readerTranslation.vocabulary.open(paper.document, scope: paper.contentHash.map(VocabularyScope.pdf))
         if let previousMarks {
             marks = previousMarks
         } else if let id = paper.entryID {
@@ -1004,7 +1004,7 @@ final class ReaderModel: ObservableObject {
 fileprivate final class ReaderTranslationPreferences {
     @Published private(set) var value: ReaderPreferences
     private let credentials: PaperCredentials
-    private let store: PaperStore
+    let store: PaperStore
     private var sessionKeys: [String: String] = [:]
 
     init(_ value: ReaderPreferences, store: PaperStore, credentials: PaperCredentials) {
@@ -1084,7 +1084,7 @@ final class PDFSelectionTranslator: ObservableObject {
         self.settings = settings
         self.api = api
         preferences = settings.value
-        vocabulary = VocabularyDiscovery(api: api) {
+        vocabulary = VocabularyDiscovery(api: api, directory: settings.store.directory) {
             let config = settings.value.api
             return (config, try settings.requiredKey(config))
         }

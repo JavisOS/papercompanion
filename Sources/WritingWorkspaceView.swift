@@ -86,7 +86,7 @@ struct WritingWorkspaceView: View {
         }
         .onChange(of: model.document, initial: true) { _, document in
             translation.resetSelection()
-            translation.vocabulary.open(document)
+            translation.vocabulary.open(document, scope: model.mainFile.map(VocabularyScope.project))
         }
         .onChange(of: model.sourceJump) { _, jump in
             if jump != nil { pane = .source }

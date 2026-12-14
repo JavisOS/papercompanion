@@ -18,6 +18,12 @@ struct VocabularyPane: View {
 
     @ViewState private var newOnly = true
     @ViewState private var lastAddition: VocabularyEntry?
+    @ViewState private var section = Section.latest
+    @ViewState private var clearing: UUID?
+
+    private enum Section: Hashable {
+        case latest, all, past(UUID)
+    }
 
     private var configured: Bool {
         (try? configuration.checkedModel()) != nil && (try? configuration.endpoint()) != nil
@@ -43,11 +49,13 @@ struct VocabularyPane: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if let source {
-                        if discovery.terms.isEmpty { introduction }
+                        if discovery.rounds.isEmpty { introduction }
                         controls
                         if let message = discovery.errorMessage { error(message) }
                         if let message = book.errorMessage { error(message) }
-                        if !discovery.terms.isEmpty { suggestions(source: source) }
+                        if let latest = discovery.rounds.last {
+                            suggestions(source: source, latest: latest)
+                        }
                     } else {
                         Label("打开 PDF 或编译出预览后，就可以在这里识别词汇。", systemImage: "doc.text")
                             .foregroundStyle(.secondary).padding(.top, 12)
@@ -56,12 +64,24 @@ struct VocabularyPane: View {
                 .frame(maxWidth: .infinity, alignment: .topLeading)
                 .padding(13)
             }
-            .id(discovery.resultID)
+            .id(section)
         }
+        .id(discovery.resultID)
         .onChange(of: discovery.resultID, initial: true) { _, _ in
-            // Show the definition even if the user explicitly looks up a word they already know.
-            newOnly = !(discovery.singleLookup && discovery.terms.first.flatMap { book.entry(for: $0.term) } != nil)
+            section = .latest
+            newOnly = discovery.rounds.last?.selection != true
             lastAddition = nil
+            clearing = nil
+        }
+        .alert("清除本文的词汇识别记录？", isPresented: Binding(
+            get: { clearing != nil }, set: { if !$0 { clearing = nil } }
+        ), presenting: clearing) { id in
+            Button("清除记录", role: .destructive) {
+                if discovery.resultID == id { discovery.clearHistory() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("将删除本文各轮识别结果，下一次从头识别。单词本和复习进度会保留。")
         }
     }
 
@@ -85,6 +105,10 @@ struct VocabularyPane: View {
                     Spacer()
                     Button("取消", action: discovery.cancel)
                 }
+            } else if discovery.historyUnavailable {
+                Button("重新读取记录", action: discovery.reloadHistory)
+            } else if discovery.needsSave {
+                Button("重试保存", action: discovery.saveHistory)
             } else if !configured {
                 Button("配置翻译 API…", action: openSettings)
                     .buttonStyle(.borderedProminent)
@@ -94,31 +118,48 @@ struct VocabularyPane: View {
                     VStack(alignment: .leading, spacing: 6) { actions }
                 }
             }
-            Text("点击后调用一次翻译 API。识别本文会发送正文摘录，识别选区只发送选中文字，最多 12,000 个字符。")
+            Text("每次点击调用一次翻译 API。发送最多 12,000 字符的正文摘录及相关已识别英文词，或仅发送选区。每轮结果保存在本机。")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     @ViewBuilder private var actions: some View {
-        Button("识别本文词汇") { discovery.identify(selectionOnly: false) }
+        Button(discovery.rounds.isEmpty ? "识别本文词汇" : "继续发现新词") { discovery.identify(selectionOnly: false) }
             .buttonStyle(.borderedProminent)
-            .help("从 PDF 的不同页面抽取英文正文，每次最多推荐 16 条")
+            .help("轮换 PDF 正文摘录，并排除本文已经识别过的英文词汇")
         Button("只识别选区") { discovery.identify(selectionOnly: true) }
             .disabled(!discovery.hasSelection)
             .help("先在 PDF 中选中英文，只将选区发给翻译 API")
     }
 
-    private func suggestions(source: String) -> some View {
-        let fresh = discovery.terms.filter { book.entry(for: $0.term) == nil }
-        let visible = newOnly ? fresh : discovery.terms
+    private func suggestions(source: String, latest: VocabularyRound) -> some View {
+        let current: VocabularyRound? = switch section {
+        case .all: nil
+        case .latest: latest
+        case .past(let id): discovery.rounds.first { $0.id == id }
+        }
+        let words = current?.words ?? discovery.terms
+        let filterRepeats = section == .latest && !latest.selection
+        let pool = filterRepeats ? discovery.latestNovel : words
+        let known = Dictionary(uniqueKeysWithValues: book.entries.map { ($0.id, $0) })
+        let fresh = pool.filter { known[VocabularyBook.key($0.term)] == nil }
+        let visible = newOnly ? fresh : words
         return VStack(alignment: .leading, spacing: 11) {
             Divider()
+            historyMenu
+            if current?.truncated == true {
+                error("模型输出达到上限，仅保留已完整返回并通过核对的词条。")
+            }
             HStack {
-                Text("新词 \(fresh.count) / \(discovery.terms.count)").font(.headline)
+                Text("新词 \(fresh.count) / \(words.count)").font(.headline)
                 Spacer(minLength: 3)
                 Toggle("仅看新词", isOn: $newOnly)
                     .toggleStyle(.checkbox).controlSize(.small)
+            }
+            if filterRepeats && words.count > pool.count {
+                Text("本轮有 \(words.count - pool.count) 条在本文出现过。取消「仅看新词」可查看。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             if let lastAddition, book.entry(for: lastAddition.word.term) == lastAddition {
                 HStack {
@@ -134,12 +175,48 @@ struct VocabularyPane: View {
                 .font(.callout)
             }
             if visible.isEmpty {
-                Text("这些词都已加入或标为已掌握。取消「仅看新词」可以查看全部。")
-                    .foregroundStyle(.secondary)
+                if pool.isEmpty {
+                    Text("本轮没有发现新词。可以回看本文全部词汇，或选一段感兴趣的英文单独识别。")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("这些词都已加入或标为已掌握。取消「仅看新词」可以查看全部。")
+                        .foregroundStyle(.secondary)
+                }
             }
-            ForEach(visible, id: \.term) { word in
-                card(word, source: source, entry: book.entry(for: word.term))
+            LazyVStack(spacing: 11) {
+                ForEach(visible, id: \.term) { word in
+                    card(word, source: source, entry: known[VocabularyBook.key(word.term)])
+                }
             }
+        }
+    }
+
+    private var historyMenu: some View {
+        HStack(spacing: 8) {
+            Picker("识别记录", selection: Binding(
+                get: { section }, set: { choice in
+                    section = choice
+                    newOnly = choice == .latest && discovery.rounds.last?.selection != true
+                    lastAddition = nil
+                }
+            )) {
+                Text("最近一轮 · 第 \(discovery.rounds.count) 轮").tag(Section.latest)
+                Text("本文全部 · \(discovery.terms.count) 词").tag(Section.all)
+                if discovery.rounds.count > 1 {
+                    Divider()
+                    ForEach(Array(discovery.rounds.dropLast().enumerated().reversed()), id: \.element.id) { index, item in
+                        let when = item.date.formatted(.dateTime.month().day().hour().minute())
+                        Text("第 \(index + 1) 轮 · \(item.selection ? "选区" : "本文") · \(item.words.count) 词 · \(when)")
+                            .tag(Section.past(item.id))
+                    }
+                }
+            }
+            .labelsHidden().lineLimit(1)
+            .help("查看各轮识别记录或本文全部词汇，不调用 API")
+            Button("清除本文识别记录", systemImage: "trash") { clearing = discovery.resultID }
+                .labelStyle(.iconOnly).buttonStyle(.borderless)
+                .disabled(discovery.busy)
+                .help("清除本文的识别记录，保留单词本")
         }
     }
 

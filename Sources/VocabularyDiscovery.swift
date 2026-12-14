@@ -1,7 +1,7 @@
 import Combine
 import PDFKit
 
-/// One transient set of suggestions per PDF pane. Only an explicit button press starts a request.
+/// Opening a document restores suggestions locally. Only an explicit button press starts a request.
 @MainActor
 final class VocabularyDiscovery: ObservableObject {
     @Published private(set) var terms: [VocabularyTerm] = []
@@ -9,7 +9,15 @@ final class VocabularyDiscovery: ObservableObject {
     @Published private(set) var hasSelection = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var resultID: UUID?
-    private(set) var singleLookup = false
+    @Published private(set) var rounds: [VocabularyRound] = []
+    @Published private(set) var latestNovel: [VocabularyTerm] = []
+    @Published private(set) var needsSave = false
+    @Published private(set) var historyUnavailable = false
+    private(set) var scope: VocabularyScope?
+    private let directory: URL?
+    private var history: VocabularyHistory?
+    private var pending: [VocabularyScope: (VocabularyHistory, [VocabularyRound])] = [:]
+    var wholeRounds: Int { rounds.lazy.filter { !$0.selection }.count }
 
     private weak var document: PDFDocument?
     private weak var view: PDFView?
@@ -17,22 +25,85 @@ final class VocabularyDiscovery: ObservableObject {
     private let api: PaperAPI
     private let credential: @MainActor () throws -> (APIConfiguration, String)
 
-    init(api: PaperAPI, credential: @escaping @MainActor () throws -> (APIConfiguration, String)) {
+    init(api: PaperAPI, directory: URL? = nil,
+         credential: @escaping @MainActor () throws -> (APIConfiguration, String)) {
         self.api = api
+        self.directory = directory
         self.credential = credential
     }
 
     deinit { request?.cancel() }
 
-    func open(_ newDocument: PDFDocument?) {
-        guard document !== newDocument || newDocument == nil else { return }
+    func open(_ newDocument: PDFDocument?, scope: VocabularyScope? = nil) {
+        guard document !== newDocument || newDocument == nil || self.scope != scope else { return }
         cancel()
         document = newDocument
-        terms = []
-        singleLookup = false
-        resultID = nil
-        errorMessage = nil
         hasSelection = false
+        if needsSave, let previous = self.scope, let history {
+            pending[previous] = (history, rounds)
+        }
+        self.scope = newDocument == nil ? nil : scope
+        if let current = self.scope, let (storage, items) = pending.removeValue(forKey: current) {
+            history = storage
+            display(items)
+            needsSave = true
+            historyUnavailable = false
+            errorMessage = "本轮记录还未写入磁盘。请在退出纸间前重试保存。"
+            return
+        }
+        needsSave = false
+        history = self.scope.flatMap { scope in directory.map { VocabularyHistory(directory: $0, scope: scope) } }
+        reloadHistory()
+    }
+
+    func reloadHistory() {
+        guard !busy, !needsSave else { return }
+        do {
+            display(try history?.load() ?? [])
+            historyUnavailable = false
+            errorMessage = nil
+        } catch {
+            display([])
+            historyUnavailable = true
+            errorMessage = "无法读取本文的词汇识别记录，已暂停识别以保护原记录。请检查 VocabularyHistory 文件夹。"
+        }
+    }
+
+    private func display(_ items: [VocabularyRound]) {
+        var seen = Set<String>()
+        let earlier = items.dropLast().reversed().flatMap(\.words).filter {
+            seen.insert(VocabularyBook.key($0.term)).inserted
+        }
+        let latest = items.last?.words ?? []
+        latestNovel = latest.filter { !seen.contains(VocabularyBook.key($0.term)) }
+        let updated = Set(latest.map { VocabularyBook.key($0.term) })
+        terms = latest + earlier.filter { !updated.contains(VocabularyBook.key($0.term)) }
+        rounds = items
+        resultID = items.last?.id
+    }
+
+    func saveHistory() {
+        guard !historyUnavailable else { return }
+        do {
+            try history?.save(rounds)
+            needsSave = false
+            errorMessage = nil
+        } catch {
+            needsSave = true
+            errorMessage = "本轮识别还未保存，请检查磁盘或原文件后重试。重试保存不会调用 API。"
+        }
+    }
+
+    func clearHistory() {
+        guard !busy, !historyUnavailable else { return }
+        do {
+            try history?.save([])
+            needsSave = false
+            errorMessage = nil
+            display([])
+        } catch {
+            errorMessage = "无法清除本文记录。请检查文件是否被修改或没有写入权限。"
+        }
     }
 
     func attach(_ view: PDFView) {
@@ -53,40 +124,39 @@ final class VocabularyDiscovery: ObservableObject {
     }
 
     func identify(selectionOnly: Bool) {
-        guard !busy, let document else { return }
+        guard !busy, !historyUnavailable, !needsSave, let document else { return }
         errorMessage = nil
         let config: APIConfiguration
         let key: String
         let selected: [Int: String]?
         do {
+            try history?.checkUnchanged()
             selected = selectionOnly ? try selectedPages(in: document) : nil
             (config, key) = try credential()
         } catch {
             errorMessage = error.localizedDescription
             return
         }
+        let round = wholeRounds
+        let exclusions = selectionOnly ? [] : terms.map(\.term)
         busy = true
         request = Task { [weak self, api] in
             do {
                 try Task.checkCancellation()
                 let pages: [Int: String]
                 if let selected { pages = selected }
-                else { pages = try await VocabularyExtraction.sample(document) }
+                else { pages = try await VocabularyExtraction.sample(document, round: round) }
                 try Task.checkCancellation()
-                let words = try await VocabularyExtraction.identify(
-                    pages: pages, configuration: config, key: key, api: api, selection: selectionOnly
+                let result = try await VocabularyExtraction.discover(
+                    pages: pages, configuration: config, key: key, api: api, selection: selectionOnly, excluding: exclusions
                 )
                 try Task.checkCancellation()
                 guard let self, self.document === document else { return }
-                if words.isEmpty {
-                    errorMessage = "没有提取到合适的词汇。可以选中一个词或一小段英文再试。"
-                } else {
-                    // Keep unprocessed suggestions accessible after looking up a particular phrase.
-                    singleLookup = selectionOnly && words.count == 1
-                    let keys = Set(words.map { VocabularyBook.key($0.term) })
-                    terms = words + terms.filter { !keys.contains(VocabularyBook.key($0.term)) }
-                    resultID = UUID()
-                }
+                // Empty and repeat-only responses also advance the sampling cursor.
+                let item = VocabularyRound(id: UUID(), date: Date(), selection: selectionOnly,
+                                           truncated: result.truncated, words: result.words)
+                display(rounds + [item])
+                saveHistory()
             } catch {
                 guard !Task.isCancelled, self?.document === document else { return }
                 self?.errorMessage = error.localizedDescription

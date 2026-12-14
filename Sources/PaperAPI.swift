@@ -646,6 +646,22 @@ struct PaperAPI {
     private func completeWithUsage(
         instructions: String, messages: [ChatMessage], config: APIConfiguration, key: String, webSearch: Bool = false
     ) async throws -> ExplanationAPIResult {
+        try await requestCompletion(instructions: instructions, messages: messages, config: config, key: key,
+                                    webSearch: webSearch, allowPartial: false).result
+    }
+
+    /// A truncated JSON list can still contain usable, independently verifiable word cards.
+    func vocabularyCompletion(instructions: String, text: String, config: APIConfiguration,
+                              key: String) async throws -> (text: String, truncated: Bool) {
+        let reply = try await requestCompletion(instructions: instructions, messages: [ChatMessage(role: "user", content: text)],
+                                                config: config, key: key, webSearch: false, allowPartial: true)
+        return (reply.result.text, reply.truncated)
+    }
+
+    private func requestCompletion(
+        instructions: String, messages: [ChatMessage], config: APIConfiguration, key: String,
+        webSearch: Bool, allowPartial: Bool
+    ) async throws -> (result: ExplanationAPIResult, truncated: Bool) {
         let model = try config.checkedModel()
         if webSearch, !config.provider.supportsExplanationWebSearch {
             throw ReaderError.message("纸间暂未接入此 API 类型的联网搜索。可关闭联网后重试。")
@@ -707,7 +723,7 @@ struct PaperAPI {
             throw ReaderError.message("API 返回的内容无法读取。")
         }
         let usage = Self.tokenUsage(payload["usage"], anthropic: config.provider.isAnthropic, responses: webAPI == .responses)
-        if let webAPI { return try webAPI.parse(payload, usage: usage) }
+        if let webAPI { return (try webAPI.parse(payload, usage: usage), false) }
         let value: String?
         let truncated: Bool
         if config.provider.isAnthropic {
@@ -719,13 +735,13 @@ struct PaperAPI {
             truncated = choice?["finish_reason"] as? String == "length"
             value = (choice?["message"] as? [String: Any])?["content"] as? String
         }
-        guard !truncated else {
+        guard !truncated || (allowPartial && value?.isEmpty == false) else {
             throw ExplanationAPIFailure(message: "返回内容被截断，请缩短选区。", usage: usage)
         }
         guard let text = value?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
             throw ExplanationAPIFailure(message: "API 没有返回可用文本。", usage: usage)
         }
-        return ExplanationAPIResult(text: text, usage: usage)
+        return (ExplanationAPIResult(text: text, usage: usage), truncated)
     }
 
     private static func tokenUsage(_ value: Any?, anthropic: Bool, responses: Bool) -> ExplanationTokenUsage? {

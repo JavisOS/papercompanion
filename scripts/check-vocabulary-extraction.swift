@@ -22,9 +22,34 @@ private final class VocabularyFixture: URLProtocol {
         }
         Self.lock.withLock { Self.requests += 1 }
         let output: [String: Any]
-        if url.path.hasSuffix("/messages") {
+        let prompt = (payload["system"] as? String) ?? messages.first!["content"]!
+        precondition(!prompt.contains("16 expressions") && !prompt.contains("16 items"))
+        if pages.count == 1, pages[9] != nil {
+            let reply = "```json\n" + #"[{"term":"bias","meaning":"偏差 \"} ]\"","page":9},{"term":"phantom","meaning":"虚构","page":9},{"term":"mitigate","meaning":"缓"#
+            if url.path.hasSuffix("/messages") {
+                output = ["stop_reason": "max_tokens", "content": [["type": "text", "text": reply]]]
+            } else {
+                output = ["choices": [["message": ["content": reply], "finish_reason": "length"]]]
+            }
+        } else if pages.count == 1, pages[11] != nil {
+            let entries: [[String: Any]] = (0..<240).map {
+                ["term": "word\($0)", "meaning": String(repeating: "测试释义", count: 22), "page": 11]
+            }
+            let reply = try! JSONSerialization.data(withJSONObject: entries)
+            precondition(reply.count > 64_000)
+            output = ["choices": [["message": ["content": String(decoding: reply, as: UTF8.self)]]]]
+        } else if pages.count == 1, pages[7] != nil {
+            guard let last = prompt.split(separator: "\n").last,
+                  let omitted = try? JSONDecoder().decode([String].self, from: Data(last.utf8)) else {
+                preconditionFailure("Missing exclusions")
+            }
+            precondition(omitted == ["ACCOUNT FOR", "confounding"])
+            precondition(!prompt.contains("private") && !prompt.contains("旧记录"))
+            output = ["choices": [["message": ["content": #"[{"term":"variance","meaning":"方差","page":7}]"#]]]]
+        } else if url.path.hasSuffix("/messages") {
             precondition(pages == [8: "thus"])
             precondition((payload["system"] as? String)?.contains("single word") == true)
+            precondition(!prompt.contains("thus") && !prompt.contains("private"))
             output = ["content": [["type": "text", "text": #"[{"term":"thus","meaning":"因此","page":"8"}]"#]]]
         } else {
             precondition(pages.count == 12 && pages[1]?.contains("account for") == true)
@@ -79,10 +104,34 @@ struct CheckVocabularyExtraction {
         let words = try await VocabularyExtraction.identify(pages: pages, configuration: service, key: "fixture", api: api)
         precondition(words.count == 1 && words.first?.term == "account for")
         precondition(words.first?.example == "We account for confounding factors in the analysis of variance.")
-        service.provider = .relayAnthropic
-        let selection = try await VocabularyExtraction.identify(pages: [8: "thus"], configuration: service,
-                                                                 key: "fixture", api: api, selection: true)
-        precondition(selection == [VocabularyTerm(term: "thus", meaning: "因此", example: "thus", page: 8)])
+        let largeInput = (0..<240).map { "word\($0)" }.joined(separator: " ")
+        let many = try await VocabularyExtraction.discover(pages: [11: largeInput], configuration: service, key: "fixture",
+                                                          api: api, selection: false, excluding: [])
+        precondition(many.words.count == 240 && many.words.last?.term == "word239" && !many.truncated)
+        let next = try await VocabularyExtraction.discover(
+            pages: [7: "We account for confounding factors in the analysis of variance."],
+            configuration: service, key: "fixture", api: api, selection: false,
+            excluding: ["ACCOUNT FOR", "account-for", "account for", "confounding", "count", "private", "旧记录"]
+        )
+        precondition(next.words.map(\.term) == ["variance"] && !next.truncated)
+        let selected: [Int: String] = [9: "We mitigate publication bias."]
+        for provider in [APIProvider.relayOpenAI, .relayAnthropic] {
+            service.provider = provider
+            let partial = try await VocabularyExtraction.discover(
+                pages: selected, configuration: service, key: "fixture", api: api, selection: true, excluding: []
+            )
+            precondition(partial.truncated && partial.words.map(\.term) == ["bias"])
+            // All other uses of PaperAPI must continue to reject partial answers.
+            do {
+                _ = try await api.complete(instructions: "Test", text: #"{"9":"We mitigate publication bias."}"#,
+                                           config: service, key: "fixture")
+                preconditionFailure("Truncated ordinary completion was accepted")
+            } catch is ExplanationAPIFailure {}
+        }
+        let selection = try await VocabularyExtraction.discover(pages: [8: "thus"], configuration: service,
+                                                                 key: "fixture", api: api, selection: true,
+                                                                 excluding: ["thus", "private"])
+        precondition(selection.words == [VocabularyTerm(term: "thus", meaning: "因此", example: "thus", page: 8)])
         do {
             _ = try await VocabularyExtraction.identify(pages: [1: String(repeating: "A", count: 12_001)],
                                                          configuration: service, key: "fixture", api: api, selection: true)
@@ -105,7 +154,7 @@ struct CheckVocabularyExtraction {
         let clipped = try VocabularyExtraction.parse(#"[{"term":"robust","meaning":"稳健的","page":5}]"#,
                                                      pages: [5: long + "robust " + long])
         precondition(clipped.first?.example.contains("robust") == true && clipped[0].example.count <= 400)
-        precondition(VocabularyFixture.count == 2)
+        precondition(VocabularyFixture.count == 8)
         print("Vocabulary extraction checks passed.")
     }
 
