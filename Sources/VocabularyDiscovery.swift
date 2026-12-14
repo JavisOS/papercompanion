@@ -154,12 +154,17 @@ final class VocabularyDiscovery: ObservableObject {
                 guard let self, self.document === document else { return }
                 // Empty and repeat-only responses also advance the sampling cursor.
                 let item = VocabularyRound(id: UUID(), date: Date(), selection: selectionOnly,
-                                           truncated: result.truncated, words: result.words)
+                                           truncated: result.truncated, words: result.words,
+                                           usage: result.usage, excludedTermCount: result.excludedTermCount)
                 display(rounds + [item])
                 saveHistory()
             } catch {
                 guard !Task.isCancelled, self?.document === document else { return }
-                self?.errorMessage = error.localizedDescription
+                if let usage = (error as? ExplanationAPIFailure)?.usage {
+                    self?.errorMessage = error.localizedDescription + "\n本次请求 · " + ExplanationTokenUsage.summary(usage)
+                } else {
+                    self?.errorMessage = error.localizedDescription
+                }
             }
             self?.busy = false
             self?.request = nil

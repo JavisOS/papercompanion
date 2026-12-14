@@ -29,6 +29,9 @@ struct VocabularyRound: Identifiable, Codable {
     let selection: Bool
     let truncated: Bool
     let words: [VocabularyTerm]
+    // A missing count identifies a pre-2.6.1 record. Zero means no history was sent.
+    let usage: ExplanationTokenUsage?
+    let excludedTermCount: Int?
 }
 
 /// Separate from Vocabulary.json: clearing a paper's suggestions never resets study progress.

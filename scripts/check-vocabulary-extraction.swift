@@ -27,10 +27,16 @@ private final class VocabularyFixture: URLProtocol {
         if pages.count == 1, pages[9] != nil {
             let reply = "```json\n" + #"[{"term":"bias","meaning":"偏差 \"} ]\"","page":9},{"term":"phantom","meaning":"虚构","page":9},{"term":"mitigate","meaning":"缓"#
             if url.path.hasSuffix("/messages") {
-                output = ["stop_reason": "max_tokens", "content": [["type": "text", "text": reply]]]
+                output = ["stop_reason": "max_tokens", "content": [["type": "text", "text": reply]],
+                          "usage": ["input_tokens": 20, "cache_read_input_tokens": 70,
+                                    "cache_creation_input_tokens": 10, "output_tokens": 42]]
             } else {
-                output = ["choices": [["message": ["content": reply], "finish_reason": "length"]]]
+                output = ["choices": [["message": ["content": reply], "finish_reason": "length"]],
+                          "usage": ["prompt_cache_hit_tokens": 70, "prompt_cache_miss_tokens": 30,
+                                    "completion_tokens": 42]]
             }
+        } else if pages.count == 1, pages[10] != nil {
+            output = ["choices": [["message": ["content": "not valid JSON"]]], "usage": ["total_tokens": 77]]
         } else if pages.count == 1, pages[11] != nil {
             let entries: [[String: Any]] = (0..<240).map {
                 ["term": "word\($0)", "meaning": String(repeating: "测试释义", count: 22), "page": 11]
@@ -38,6 +44,15 @@ private final class VocabularyFixture: URLProtocol {
             let reply = try! JSONSerialization.data(withJSONObject: entries)
             precondition(reply.count > 64_000)
             output = ["choices": [["message": ["content": String(decoding: reply, as: UTF8.self)]]]]
+        } else if pages.count == 1, let page = pages[12] {
+            // Every word except the sentinel occurs in the excerpt. The limit applies
+            // to the encoded list, including quotes, commas and brackets.
+            let list = prompt.split(separator: "\n").last!
+            let sent = try! JSONDecoder().decode([String].self, from: Data(list.utf8))
+            precondition(sent.count == 399 && list.count == 3_991)
+            precondition(sent == page.split(separator: " ").prefix(sent.count).map(String.init))
+            precondition(!prompt.contains("private"))
+            output = ["choices": [["message": ["content": "[]"]]], "usage": ["total_tokens": 1_234]]
         } else if pages.count == 1, pages[7] != nil {
             guard let last = prompt.split(separator: "\n").last,
                   let omitted = try? JSONDecoder().decode([String].self, from: Data(last.utf8)) else {
@@ -45,7 +60,8 @@ private final class VocabularyFixture: URLProtocol {
             }
             precondition(omitted == ["ACCOUNT FOR", "confounding"])
             precondition(!prompt.contains("private") && !prompt.contains("旧记录"))
-            output = ["choices": [["message": ["content": #"[{"term":"variance","meaning":"方差","page":7}]"#]]]]
+            output = ["choices": [["message": ["content": #"[{"term":"variance","meaning":"方差","page":7}]"#]]],
+                      "usage": ["prompt_tokens": 123, "completion_tokens": 45, "total_tokens": 168]]
         } else if url.path.hasSuffix("/messages") {
             precondition(pages == [8: "thus"])
             precondition((payload["system"] as? String)?.contains("single word") == true)
@@ -108,12 +124,30 @@ struct CheckVocabularyExtraction {
         let many = try await VocabularyExtraction.discover(pages: [11: largeInput], configuration: service, key: "fixture",
                                                           api: api, selection: false, excluding: [])
         precondition(many.words.count == 240 && many.words.last?.term == "word239" && !many.truncated)
+        precondition(many.usage == nil && many.excludedTermCount == 0)
         let next = try await VocabularyExtraction.discover(
             pages: [7: "We account for confounding factors in the analysis of variance."],
             configuration: service, key: "fixture", api: api, selection: false,
             excluding: ["ACCOUNT FOR", "account-for", "account for", "confounding", "count", "private", "旧记录"]
         )
         precondition(next.words.map(\.term) == ["variance"] && !next.truncated)
+        precondition(next.excludedTermCount == 2)
+        precondition(next.usage?.inputTokens == 123 && next.usage?.outputTokens == 45 && next.usage?.totalTokens == 168)
+        let history = (100...899).map { "term\($0)" }
+        let capped = try await VocabularyExtraction.discover(
+            pages: [12: history.joined(separator: " ")], configuration: service, key: "fixture",
+            api: api, selection: false, excluding: ["private"] + history
+        )
+        precondition(capped.excludedTermCount == 399) // 7 characters + quotes + comma, plus 1 bracket.
+        precondition(capped.words.isEmpty && capped.usage?.totalTokens == 1_234)
+        precondition(capped.usage?.inputTokens == nil && capped.usage?.outputTokens == nil)
+        do {
+            _ = try await VocabularyExtraction.discover(pages: [10: "We estimate variance."], configuration: service,
+                                                        key: "fixture", api: api, selection: false, excluding: [])
+            preconditionFailure("Malformed vocabulary response accepted")
+        } catch let error as ExplanationAPIFailure {
+            precondition(error.usage?.totalTokens == 77)
+        }
         let selected: [Int: String] = [9: "We mitigate publication bias."]
         for provider in [APIProvider.relayOpenAI, .relayAnthropic] {
             service.provider = provider
@@ -121,6 +155,8 @@ struct CheckVocabularyExtraction {
                 pages: selected, configuration: service, key: "fixture", api: api, selection: true, excluding: []
             )
             precondition(partial.truncated && partial.words.map(\.term) == ["bias"])
+            precondition(partial.usage?.inputTokens == 100 && partial.usage?.outputTokens == 42)
+            precondition(partial.usage?.totalTokens == 142 && partial.excludedTermCount == 0)
             // All other uses of PaperAPI must continue to reject partial answers.
             do {
                 _ = try await api.complete(instructions: "Test", text: #"{"9":"We mitigate publication bias."}"#,
@@ -132,6 +168,7 @@ struct CheckVocabularyExtraction {
                                                                  key: "fixture", api: api, selection: true,
                                                                  excluding: ["thus", "private"])
         precondition(selection.words == [VocabularyTerm(term: "thus", meaning: "因此", example: "thus", page: 8)])
+        precondition(selection.excludedTermCount == 0 && selection.usage == nil)
         do {
             _ = try await VocabularyExtraction.identify(pages: [1: String(repeating: "A", count: 12_001)],
                                                          configuration: service, key: "fixture", api: api, selection: true)
@@ -154,7 +191,7 @@ struct CheckVocabularyExtraction {
         let clipped = try VocabularyExtraction.parse(#"[{"term":"robust","meaning":"稳健的","page":5}]"#,
                                                      pages: [5: long + "robust " + long])
         precondition(clipped.first?.example.contains("robust") == true && clipped[0].example.count <= 400)
-        precondition(VocabularyFixture.count == 8)
+        precondition(VocabularyFixture.count == 10)
         print("Vocabulary extraction checks passed.")
     }
 

@@ -28,6 +28,15 @@ struct ExplanationTokenUsage: Codable, Sendable {
     let inputTokens: Int?
     let outputTokens: Int?
     let totalTokens: Int?
+
+    static func summary(_ usage: Self?) -> String {
+        let fields = [
+            usage?.inputTokens.map { "输入 \($0.formatted())" },
+            usage?.outputTokens.map { "输出 \($0.formatted())" },
+            usage?.totalTokens.map { "合计 \($0.formatted())" }
+        ].compactMap { $0 }
+        return fields.isEmpty ? "API 未报告用量" : fields.joined(separator: " · ") + " token"
+    }
 }
 
 struct ExplanationAPIResult {

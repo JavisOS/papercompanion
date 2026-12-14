@@ -246,13 +246,7 @@ struct ExplanationPane: View {
     }
 
     private func tokenUsageLine(_ title: String, usage: ExplanationTokenUsage?) -> some View {
-        let fields: [String] = [
-            usage?.inputTokens.map { "输入 \($0.formatted())" },
-            usage?.outputTokens.map { "输出 \($0.formatted())" },
-            usage?.totalTokens.map { "合计 \($0.formatted())" }
-        ].compactMap { $0 }
-        let detail = fields.isEmpty ? "API 未报告用量" : fields.joined(separator: " · ") + " token"
-        return Text(verbatim: "\(title) · \(detail)")
+        Text(verbatim: "\(title) · \(ExplanationTokenUsage.summary(usage))")
             .fixedSize(horizontal: false, vertical: true)
             .help("由解释 API 返回的本次调用用量。")
     }

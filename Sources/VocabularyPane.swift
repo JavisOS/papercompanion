@@ -148,6 +148,19 @@ struct VocabularyPane: View {
         return VStack(alignment: .leading, spacing: 11) {
             Divider()
             historyMenu
+            if let current {
+                usageDetails(current)
+            } else {
+                DisclosureGroup("查看各轮用量") {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(discovery.rounds.enumerated().reversed()), id: \.element.id) { index, round in
+                            usageDetails(round, prefix: "第 \(index + 1) 轮 · ")
+                        }
+                    }
+                    .padding(.top, 5)
+                }
+                .font(.callout)
+            }
             if current?.truncated == true {
                 error("模型输出达到上限，仅保留已完整返回并通过核对的词条。")
             }
@@ -189,6 +202,24 @@ struct VocabularyPane: View {
                 }
             }
         }
+    }
+
+    private func usageDetails(_ round: VocabularyRound, prefix: String = "") -> some View {
+        let source = round.selection ? "选区" : "正文"
+        return VStack(alignment: .leading, spacing: 3) {
+            if let count = round.excludedTermCount {
+                let history = count == 0 ? "未附带历史词条" : "附带 \(count.formatted()) 个历史词条"
+                Text(verbatim: prefix + source + " · " + history)
+                Text(verbatim: ExplanationTokenUsage.summary(round.usage))
+                    .monospacedDigit()
+            } else {
+                Text(verbatim: prefix + source + " · 旧版未记录用量")
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .help("用量来自本轮翻译 API 的回复。输入包含指令、原文和附带的英文词条。历史词条列表最多 4,000 个字符。")
     }
 
     private var historyMenu: some View {

@@ -652,10 +652,9 @@ struct PaperAPI {
 
     /// A truncated JSON list can still contain usable, independently verifiable word cards.
     func vocabularyCompletion(instructions: String, text: String, config: APIConfiguration,
-                              key: String) async throws -> (text: String, truncated: Bool) {
-        let reply = try await requestCompletion(instructions: instructions, messages: [ChatMessage(role: "user", content: text)],
-                                                config: config, key: key, webSearch: false, allowPartial: true)
-        return (reply.result.text, reply.truncated)
+                              key: String) async throws -> (result: ExplanationAPIResult, truncated: Bool) {
+        try await requestCompletion(instructions: instructions, messages: [ChatMessage(role: "user", content: text)],
+                                    config: config, key: key, webSearch: false, allowPartial: true)
     }
 
     private func requestCompletion(

@@ -4,14 +4,19 @@ import PDFKit
 
 private final class HistoryFixture: URLProtocol {
     private static let lock = NSLock()
-    private static var responses: [String] = []
+    private static var responses: [Data] = []
     private static var prompts: [String] = []
     static var requests: [String] { lock.withLock { prompts } }
 
-    static func respond(with words: [String]) {
+    static func respond(with words: [String], usage: (input: Int, output: Int)?) {
         let items = words.map { ["term": $0, "meaning": "测试释义", "page": "1"] }
         let result = String(decoding: try! JSONSerialization.data(withJSONObject: items), as: UTF8.self)
-        lock.withLock { responses.append(result) }
+        var payload: [String: Any] = ["choices": [["message": ["content": result]]]]
+        if let usage {
+            payload["usage"] = ["prompt_tokens": usage.input, "completion_tokens": usage.output]
+        }
+        let data = try! JSONSerialization.data(withJSONObject: payload)
+        lock.withLock { responses.append(data) }
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -23,12 +28,11 @@ private final class HistoryFixture: URLProtocol {
         precondition(url.host == "history.example.test")
         let body = try! JSONSerialization.jsonObject(with: requestBody()) as! [String: Any]
         let messages = body["messages"] as! [[String: String]]
-        let output = Self.lock.withLock {
+        let data = Self.lock.withLock {
             precondition(!Self.responses.isEmpty, "Unexpected vocabulary request")
             Self.prompts.append(messages.first!["content"]!.lowercased())
             return Self.responses.removeFirst()
         }
-        let data = try! JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": output]]]])
         let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)
@@ -86,7 +90,8 @@ struct CheckVocabularyHistory {
         book.add(first.terms[0], source: "Separate paper", mastered: true)
         first.open(pdfA, scope: scopeA)
         precondition(first.rounds.isEmpty && first.terms.isEmpty)
-        try await scan(first, ["robustness"])
+        try await scan(first, ["robustness"], usage: (175, 20))
+        precondition(first.rounds[0].excludedTermCount == 0)
         precondition(first.latestNovel.map(\.term) == ["robustness"])
         precondition(!first.rounds[0].selection && !first.rounds[0].truncated)
         let originalID = first.rounds[0].id
@@ -96,8 +101,10 @@ struct CheckVocabularyHistory {
         reopened.open(pdfA, scope: scopeA)
         precondition(reopened.rounds.map(\.id) == [originalID])
         precondition(reopened.terms.map(\.term) == ["robustness"])
+        precondition(reopened.rounds[0].usage?.inputTokens == 175 && reopened.rounds[0].usage?.outputTokens == 20)
         precondition(keyReads == 2 && HistoryFixture.requests.count == 2)
-        try await scan(reopened, ["ROBUSTNESS", "replication"])
+        try await scan(reopened, ["ROBUSTNESS", "replication"], usage: (189, 52))
+        precondition(reopened.rounds[1].excludedTermCount == 1)
         let prompt = HistoryFixture.requests.last!
         precondition(prompt.contains("robustness") && !prompt.contains("variability"))
         precondition(!prompt.contains("测试释义") && !prompt.contains("separate paper"))
@@ -106,12 +113,15 @@ struct CheckVocabularyHistory {
 
         try await scan(reopened, ["replication"])
         precondition(reopened.latestNovel.isEmpty && reopened.terms.count == 2)
-        try await scan(reopened, [])
+        try await scan(reopened, [], usage: (215, 2))
         precondition(reopened.latestNovel.isEmpty && reopened.rounds.last!.words.isEmpty)
         let resumed = launch()
         resumed.open(pdfA, scope: scopeA)
         precondition(resumed.rounds.map(\.id) == reopened.rounds.map(\.id))
         precondition(resumed.terms.count == 2)
+        // Missing usage stays unknown, even between two metered rounds.
+        precondition(resumed.rounds.map { $0.usage?.totalTokens } == [195, 241, nil, 217])
+        precondition(resumed.rounds.map(\.excludedTermCount) == [0, 1, 2, 2])
         try await scan(resumed, ["reproducibility"])
         precondition(resumed.latestNovel.map(\.term) == ["reproducibility"])
         precondition(resumed.terms.count == 3)
@@ -122,11 +132,12 @@ struct CheckVocabularyHistory {
         let page = pdfA.page(at: 0)!
         view.currentSelection = page.selection(for: (page.string! as NSString).range(of: "replication"))
         resumed.attach(view)
-        try await scan(resumed, ["replication"], selection: true)
+        try await scan(resumed, ["replication"], selection: true, usage: (74, 18))
         precondition(resumed.rounds.last!.selection && resumed.terms.count == 3)
         precondition(!HistoryFixture.requests.last!.contains("robustness"))
         first.open(pdfA, scope: scopeA)
         precondition(first.rounds.count == 6 && first.rounds.last!.selection)
+        precondition(first.rounds.last!.usage?.totalTokens == 92 && first.rounds.last!.excludedTermCount == 0)
         first.clearHistory()
         precondition(first.rounds.isEmpty && first.terms.isEmpty)
         reopened.open(pdfB, scope: scopeB)
@@ -142,10 +153,11 @@ struct CheckVocabularyHistory {
             try Data().write(to: file)
         }
         resumed.open(pdfA, scope: .project(files[0]))
-        try await scan(resumed, ["replication"])
+        try await scan(resumed, ["replication"], usage: (120, 33))
         let projectID = resumed.rounds[0].id
         resumed.open(pdfB, scope: .project(files[0]))
         precondition(resumed.rounds.map(\.id) == [projectID])
+        precondition(resumed.rounds[0].usage?.totalTokens == 153)
         resumed.open(pdfA, scope: .project(files[1]))
         precondition(resumed.rounds.isEmpty)
         first.open(pdfB, scope: .project(files[0]))
@@ -157,7 +169,7 @@ struct CheckVocabularyHistory {
         let backup = folder.appendingPathComponent("history-backup")
         let retry = launch()
         retry.open(pdfA, scope: scopeA)
-        try await scan(retry, ["robustness"]) {
+        try await scan(retry, ["robustness"], usage: (240, 23)) {
             try FileManager.default.moveItem(at: historyDir, to: backup)
             try Data("blocked".utf8).write(to: historyDir)
         }
@@ -176,9 +188,10 @@ struct CheckVocabularyHistory {
         let restored = launch()
         restored.open(pdfA, scope: scopeA)
         precondition(restored.rounds.map(\.id) == [unsavedID])
+        precondition(restored.rounds[0].usage?.totalTokens == 263)
         precondition(keyReads == 9 && HistoryFixture.requests.count == 9)
 
-        // Damaged history must not be silently reset by a new paid request.
+        // Reconstruct a 2.6.0 history without the new keys, then append a metered round.
         let filesOnDisk = try FileManager.default.contentsOfDirectory(
             at: historyDir, includingPropertiesForKeys: nil
         ).filter { $0.pathExtension == "json" }
@@ -187,23 +200,42 @@ struct CheckVocabularyHistory {
             precondition(bytes.range(of: Data("synthetic-history-credential".utf8)) == nil)
             return bytes.range(of: Data(projectID.uuidString.utf8)) != nil
         }!
+        var archive = try JSONSerialization.jsonObject(with: Data(contentsOf: projectArchive)) as! [String: Any]
+        var rounds = archive["rounds"] as! [[String: Any]]
+        rounds[0]["usage"] = nil
+        rounds[0]["excludedTermCount"] = nil
+        archive["rounds"] = rounds
+        try JSONSerialization.data(withJSONObject: archive).write(to: projectArchive)
+        let legacy = launch()
+        legacy.open(pdfA, scope: .project(files[0]))
+        precondition(legacy.rounds.map(\.id) == [projectID] && legacy.terms.map(\.term) == ["replication"])
+        precondition(legacy.rounds[0].usage == nil && legacy.rounds[0].excludedTermCount == nil)
+        precondition(keyReads == 9 && HistoryFixture.requests.count == 9)
+        try await scan(legacy, ["variability"], usage: (142, 24))
+        legacy.open(nil)
+        legacy.open(pdfA, scope: .project(files[0]))
+        precondition(legacy.rounds.map { $0.usage?.totalTokens } == [nil, 166])
+        precondition(legacy.rounds.map(\.excludedTermCount) == [nil, 1])
+
+        // Damaged history must not be silently reset by a new paid request.
         let damaged = Data("{".utf8)
         try damaged.write(to: projectArchive)
         let protected = launch()
         protected.open(pdfB, scope: .project(files[0]))
         protected.identify(selectionOnly: false)
         precondition(protected.historyUnavailable && protected.errorMessage != nil && !protected.busy)
-        precondition(keyReads == 9 && HistoryFixture.requests.count == 9)
+        precondition(keyReads == 10 && HistoryFixture.requests.count == 10)
         let after = try Data(contentsOf: projectArchive)
         precondition(after == damaged)
         print("Vocabulary history checks passed.")
     }
 
     private static func scan(_ model: VocabularyDiscovery, _ words: [String], selection: Bool = false,
+                             usage: (input: Int, output: Int)? = nil,
                              afterStart: (() throws -> Void)? = nil) async throws {
         let previous = model.rounds.count
         let calls = HistoryFixture.requests.count
-        HistoryFixture.respond(with: words)
+        HistoryFixture.respond(with: words, usage: usage)
         model.identify(selectionOnly: selection)
         try afterStart?()
         for _ in 0..<500 {
@@ -212,6 +244,13 @@ struct CheckVocabularyHistory {
         }
         precondition(!model.busy && model.rounds.count == previous + 1, model.errorMessage ?? "Missing round")
         precondition(HistoryFixture.requests.count == calls + 1)
+        let actual = model.rounds.last!.usage
+        if let usage {
+            precondition(actual?.inputTokens == usage.input && actual?.outputTokens == usage.output)
+            precondition(actual?.totalTokens == usage.input + usage.output)
+        } else {
+            precondition(actual == nil)
+        }
     }
 
     private static func makePDF(_ sentence: String) -> PDFDocument {
