@@ -6,7 +6,9 @@ import UniformTypeIdentifiers
 
 struct WritingWorkspaceView: View {
     private enum Pane: Hashable {
-        case source, translation, vocabulary
+        case source, writing, translation, vocabulary
+
+        var showsSource: Bool { self == .source || self == .writing }
     }
 
     @ObservedObject var model: WritingWorkspaceModel
@@ -20,6 +22,8 @@ struct WritingWorkspaceView: View {
     @ViewState private var confirmReload = false
     @ViewState private var cursor = SourceCursor(line: 1, column: 1)
     @ViewState private var exportError: String?
+    @ViewState private var editor = WritingEditorConnection()
+    @StateObject private var draft = WritingDraft()
 
     var body: some View {
         Group {
@@ -88,11 +92,14 @@ struct WritingWorkspaceView: View {
             translation.resetSelection()
             translation.vocabulary.open(document, scope: model.mainFile.map(VocabularyScope.project))
         }
+        .onChange(of: model.mainFile) { _, _ in draft.clear() }
         .onChange(of: model.sourceJump) { _, jump in
-            if jump != nil { pane = .source }
+            if let jump, !jump.followsPDFSelection, pane != .writing { pane = .source }
         }
         .onChange(of: model.selectedFile) { _, _ in revealSelectedFile() }
         .onDisappear {
+            draft.clear()
+            model.clearWritingTarget()
             translation.resetSelection()
             translation.vocabulary.cancel()
         }
@@ -114,7 +121,8 @@ struct WritingWorkspaceView: View {
                     }
                     Divider()
                     ZStack {
-                        WritingPDFCanvas(model: model, translator: translation, translatesSelection: pane == .translation)
+                        WritingPDFCanvas(model: model, translator: translation, translatesSelection: pane == .translation,
+                                         followsSelection: pane.showsSource, selectsSentences: pane == .writing)
                         if model.document == nil {
                             ContentUnavailableView(
                                 model.isBuilding ? "正在生成 PDF…" : "等待 PDF 预览",
@@ -133,12 +141,13 @@ struct WritingWorkspaceView: View {
                     paneHeader {
                         Picker("右侧面板", selection: $pane) {
                             Text("LaTeX").tag(Pane.source)
+                            Text("中译英").tag(Pane.writing)
                             Text("翻译").tag(Pane.translation)
                             Text("词汇").tag(Pane.vocabulary)
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        .frame(width: 222)
+                        .frame(maxWidth: 276)
                         Spacer()
                         if pane != .source {
                             Button("API 设置", systemImage: "gearshape") { settingsVisible = true }
@@ -149,10 +158,17 @@ struct WritingWorkspaceView: View {
                     }
                     Divider()
                     ZStack(alignment: .topLeading) {
-                        sourcePane
-                            .opacity(pane == .source ? 1 : 0)
-                            .allowsHitTesting(pane == .source)
-                            .accessibilityHidden(pane != .source)
+                        VSplitView {
+                            sourcePane.frame(minHeight: 98, maxHeight: .infinity)
+                            if pane == .writing {
+                                WritingDraftPane(model: model, translation: translation, draft: draft,
+                                                 editor: editor, settings: { settingsVisible = true })
+                                    .frame(minHeight: 265, idealHeight: 370, maxHeight: .infinity)
+                            }
+                        }
+                        .opacity(pane.showsSource ? 1 : 0)
+                        .allowsHitTesting(pane.showsSource)
+                        .accessibilityHidden(!pane.showsSource)
                         if pane == .translation {
                             TranslationPane(
                                 model: translation,
@@ -239,7 +255,7 @@ struct WritingWorkspaceView: View {
                         expandedFolders: $expandedFolders,
                         open: { file in
                             model.selectSource(file)
-                            if model.selectedFile == file { pane = .source }
+                            if model.selectedFile == file && pane != .writing { pane = .source }
                         },
                         setMain: { file in model.setMainFile(file) }
                     )
@@ -300,8 +316,10 @@ struct WritingWorkspaceView: View {
                     file: file,
                     text: model.sourceText,
                     jump: model.sourceJump,
-                    isActive: pane == .source,
+                    isActive: pane.showsSource,
+                    connection: editor,
                     edit: model.editSource,
+                    select: model.selectForWriting,
                     navigate: { model.jumpFromSource(line: $0.line, column: $0.column) },
                     cursorChanged: { cursor = $0 }
                 )
@@ -465,6 +483,8 @@ private struct WritingPDFCanvas: NSViewRepresentable {
     @ObservedObject var model: WritingWorkspaceModel
     let translator: PDFSelectionTranslator
     let translatesSelection: Bool
+    let followsSelection: Bool
+    let selectsSentences: Bool
 
     func makeCoordinator() -> Coordinator { Coordinator(model: model, translator: translator) }
 
@@ -485,6 +505,7 @@ private struct WritingPDFCanvas: NSViewRepresentable {
         let document = model.document
         context.coordinator.replaceDocument(document, in: view)
         context.coordinator.configureTranslation(translatesSelection, in: view)
+        context.coordinator.passage.configure(follow: followsSelection, sentences: selectsSentences, view: view)
         if let jump = model.pdfJump {
             context.coordinator.apply(jump, in: view)
         }
@@ -498,6 +519,7 @@ private struct WritingPDFCanvas: NSViewRepresentable {
         private var selectionObserver: NSObjectProtocol?
         private var translatesSelection = false
         private var lastJump: UUID?
+        let passage = WritingPDFLink()
 
         init(model: WritingWorkspaceModel, translator: PDFSelectionTranslator) {
             self.model = model
@@ -509,12 +531,14 @@ private struct WritingPDFCanvas: NSViewRepresentable {
         }
 
         func observe(_ view: PDFView) {
+            passage.observe(view, model: model)
             translator?.vocabulary.attach(view)
             selectionObserver = NotificationCenter.default.addObserver(forName: .PDFViewSelectionChanged, object: view, queue: .main) { [weak self, weak view] _ in
                 Task { @MainActor in
                     if let view {
                         self?.translator?.vocabulary.selectionChanged(in: view)
                         self?.translateSelection(in: view)
+                        self?.passage.selectionChanged(view)
                     }
                 }
             }
@@ -525,7 +549,9 @@ private struct WritingPDFCanvas: NSViewRepresentable {
                 guard (0..<document.pageCount).contains(index) else { return false }
                 let media = self?.pageBounds(page) ?? .zero
                 let coordinate = view.convert(point, to: page)
-                self?.model?.jumpFromPDF(pageNumber: index + 1, x: coordinate.x - media.minX, y: media.maxY - coordinate.y)
+                if self?.passage.handleControlClick(view, page: page, point: coordinate) != true {
+                    self?.model?.jumpFromPDF(pageNumber: index + 1, x: coordinate.x - media.minX, y: media.maxY - coordinate.y)
+                }
                 return true
             }
         }
@@ -599,49 +625,14 @@ private struct WritingPDFCanvas: NSViewRepresentable {
     }
 }
 
-private struct SourceCursor: Equatable {
-    let line: Int
-    let column: Int
-
-    init(line: Int, column: Int) {
-        self.line = line
-        self.column = column
-    }
-
-    init(in text: NSString, at location: Int) {
-        let index = min(max(location, 0), text.length)
-        var line = 1
-        var start = 0
-        while start < index {
-            let range = text.lineRange(for: NSRange(location: start, length: 0))
-            let end = NSMaxRange(range)
-            guard end <= index && range.length > 0,
-                  text.rangeOfCharacter(from: .newlines, options: .backwards, range: range).location != NSNotFound else { break }
-            start = end
-            line += 1
-        }
-        self.init(line: line, column: index - start + 1)
-    }
-
-    func range(in text: NSString) -> NSRange {
-        var start = 0
-        for _ in 1..<max(line, 1) {
-            guard start < text.length else { break }
-            start = NSMaxRange(text.lineRange(for: NSRange(location: start, length: 0)))
-        }
-        var contentsEnd = start
-        text.getLineStart(nil, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: start, length: 0))
-        let offset = min(start + max(column - 1, 0), contentsEnd)
-        return NSRange(location: offset, length: 0)
-    }
-}
-
 private struct LatexSourceEditor: NSViewRepresentable {
     let file: URL
     let text: String
     let jump: WritingWorkspaceModel.SourceJump?
     let isActive: Bool
+    let connection: WritingEditorConnection
     let edit: (String) -> Void
+    let select: (URL, NSRange) -> Void
     let navigate: (SourceCursor) -> Void
     let cursorChanged: (SourceCursor) -> Void
 
@@ -687,7 +678,13 @@ private struct LatexSourceEditor: NSViewRepresentable {
                 guard let self, let editor, parent.isActive else { return false }
                 let index = editor.characterIndexForInsertion(at: point)
                 let cursor = SourceCursor(in: editor.string as NSString, at: index)
+                // A deferred selection callback would cancel the forward SyncTeX
+                // query immediately after starting it.
+                applyingUpdate = true
                 editor.setSelectedRange(NSRange(location: min(index, (editor.string as NSString).length), length: 0))
+                applyingUpdate = false
+                parent.select(parent.file, editor.selectedRange())
+                reportCursor(editor, at: editor.selectedRange().location)
                 parent.navigate(cursor)
                 return true
             }
@@ -699,6 +696,8 @@ private struct LatexSourceEditor: NSViewRepresentable {
             }
             editor.isEditable = parent.isActive
             guard parent.isActive else { return }
+            parent.connection.editor = editor
+            parent.connection.file = parent.file
             guard activeFile != parent.file || !editor.hasMarkedText() else { return }
             applyingUpdate = true
             defer { applyingUpdate = false }
@@ -713,12 +712,12 @@ private struct LatexSourceEditor: NSViewRepresentable {
             guard let jump = parent.jump, jump.file == activeFile, jump.id != lastJump else { return }
             lastJump = jump.id
             let contents = editor.string as NSString
-            let offset = SourceCursor(line: jump.line, column: jump.column).range(in: contents)
-            editor.window?.makeFirstResponder(editor)
+            let offset = jump.selection ?? SourceCursor(line: jump.line, column: jump.column).range(in: contents)
+            if !jump.followsPDFSelection { editor.window?.makeFirstResponder(editor) }
             editor.setSelectedRange(offset)
             editor.scrollRangeToVisible(offset)
             let line = contents.lineRange(for: offset)
-            if line.length > 0 { editor.showFindIndicator(for: line) }
+            if jump.selection == nil && line.length > 0 { editor.showFindIndicator(for: line) }
             reportCursor(editor, at: offset.location)
         }
 
@@ -730,6 +729,10 @@ private struct LatexSourceEditor: NSViewRepresentable {
         func textViewDidChangeSelection(_ notification: Notification) {
             guard !applyingUpdate, let editor = notification.object as? NSTextView else { return }
             reportCursor(editor, at: editor.selectedRange().location)
+            guard parent.isActive, let file = activeFile, editor.window?.firstResponder === editor,
+                  !editor.hasMarkedText() else { return }
+            let selected = editor.selectedRange()
+            parent.select(file, selected)
         }
 
         private func reportCursor(_ editor: NSTextView, at location: Int) {

@@ -11,6 +11,8 @@ final class WritingWorkspaceModel: ObservableObject {
         let file: URL
         let line: Int
         let column: Int
+        var selection: NSRange?
+        var followsPDFSelection = false
     }
 
     struct PDFJump: Equatable {
@@ -34,6 +36,8 @@ final class WritingWorkspaceModel: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var sourceJump: SourceJump?
     @Published private(set) var pdfJump: PDFJump?
+    @Published private(set) var writingTarget: WritingTarget?
+    @Published private(set) var writingHint: String?
     @Published private(set) var engine: LatexEngine = .pdfLaTeX
     @Published private(set) var historyVersions: [WritingHistoryVersion] = []
     @Published private(set) var historyError: String?
@@ -164,6 +168,7 @@ final class WritingWorkspaceModel: ObservableObject {
             scheduledBuild?.cancel()
             activeBuild?.cancel()
             activeJump?.cancel()
+            clearWritingTarget()
             session = UUID()
             revision = 0
             compiledRevision = nil
@@ -217,12 +222,15 @@ final class WritingWorkspaceModel: ObservableObject {
 
     func selectSource(_ file: URL) {
         activeJump?.cancel()
+        clearWritingTarget()
         sourceJump = nil
         trySelect(file)
     }
 
     func editSource(_ text: String) {
         guard let file = selectedFile, var buffer = buffers[file], text != buffer.text else { return }
+        clearWritingTarget()
+        sourceJump = nil
         buffer.text = text
         buffers[file] = buffer
         sourceText = text
@@ -264,6 +272,9 @@ final class WritingWorkspaceModel: ObservableObject {
         }
         do {
             let replacement = try SourceBuffer(file: checkedSource(file))
+            clearWritingTarget()
+            activeJump?.cancel()
+            sourceJump = nil
             let changed = replacement.text != sourceText || selectedSourceHasUnsavedChanges
             buffers[file] = replacement
             hasUnsavedChanges = buffers.values.contains(where: \.isDirty)
@@ -281,6 +292,7 @@ final class WritingWorkspaceModel: ObservableObject {
     func setEngine(_ engine: LatexEngine) {
         guard engine != self.engine else { return }
         self.engine = engine
+        clearWritingTarget()
         revision += 1
         buildNow()
     }
@@ -396,6 +408,7 @@ final class WritingWorkspaceModel: ObservableObject {
         scheduledHistory?.cancel()
         scheduledHistory = nil
         sourceJump = nil
+        clearWritingTarget()
         pdfJump = nil
         revision += 1
 
@@ -437,10 +450,61 @@ final class WritingWorkspaceModel: ObservableObject {
         refreshProjectTree()
     }
 
-    func jumpFromPDF(pageNumber: Int, x: CGFloat, y: CGFloat) {
-        guard pageNumber > 0, x.isFinite, y.isFinite, x >= 0, y >= 0,
-              let (tools, build) = syncContext() else { return }
+    func clearWritingTarget(_ reason: String? = nil) {
+        writingTarget = nil
+        writingHint = reason
+    }
+
+    func cancelWritingLocation(_ reason: String) {
         activeJump?.cancel()
+        clearWritingTarget(reason)
+    }
+
+    func selectForWriting(file: URL, range: NSRange) {
+        guard file == selectedFile else { return }
+        activeJump?.cancel()
+        setWritingTarget(file: file, range: range)
+    }
+
+    private func setWritingTarget(file: URL, range: NSRange) {
+        var next = WritingTarget(session: session, revision: revision, file: file, text: sourceText, range: range)
+        if next != nil && range.length > 0 && !WritingPassage.isProse(range, in: sourceText, manual: true) { next = nil }
+        if next != writingTarget { writingTarget = next }
+        writingHint = next == nil ? "请在 .tex 源码中只选正文，避开命令、公式和引用。" : nil
+    }
+
+    func applyEnglish(_ english: String, to target: WritingTarget, editor: WritingEditorConnection) throws {
+        guard target == writingTarget, target.session == session, target.revision == revision,
+              target.file == selectedFile, !hasUnsavedChanges, let buffer = buffers[target.file],
+              try checkedSource(target.file) == target.file,
+              buffer.matchesSavedData(try Data(contentsOf: target.file)) else {
+            throw WritingEditError("源码已变化或尚未保存。请核对磁盘版本，重新选中要改的文字。")
+        }
+        guard WritingPassage.isProse(target.range, in: sourceText, manual: true) else {
+            throw WritingEditError("当前位置可能在命令、公式或引用里。请在源码中重新选择正文。")
+        }
+        let replacement = target.replacement(for: english, in: sourceText)
+        guard !replacement.isEmpty, !replacement.utf8.elementsEqual(target.original.utf8),
+              let range = Range(target.range, in: sourceText) else {
+            throw WritingEditError("译文为空或与原文相同，没有修改源码。")
+        }
+        let expected = sourceText.replacingCharacters(in: range, with: replacement)
+        try editor.replace(target, in: sourceText, with: replacement)
+        guard sourceText.utf8.elementsEqual(expected.utf8), !hasUnsavedChanges else {
+            throw WritingEditError("未能确认写入成功。请核对编辑器中的内容和保存提示。")
+        }
+    }
+
+    func jumpFromPDF(pageNumber: Int, x: CGFloat, y: CGFloat, selectedText: String? = nil,
+                     end: LatexPDFLocation? = nil) {
+        activeJump?.cancel()
+        clearWritingTarget()
+        guard pageNumber > 0, x.isFinite, y.isFinite, x >= 0, y >= 0,
+              let (tools, build) = syncContext() else {
+            if selectedText != nil { writingHint = "请等 PDF 更新后再选，或直接在源码中选取。" }
+            return
+        }
+        if selectedText != nil { writingHint = "正在定位源码…" }
         let currentSession = session
         let currentRevision = revision
         let location = LatexPDFLocation(page: pageNumber, x: Double(x), y: Double(y))
@@ -450,14 +514,38 @@ final class WritingWorkspaceModel: ObservableObject {
                 guard let self, self.isCurrentJump(currentSession, currentRevision, build) else { return }
                 guard let result else {
                     self.status = "这里没有可同步的 LaTeX 源码。"
+                    self.writingHint = "未找到对应源码，请在 LaTeX 中手动选择。"
                     return
                 }
                 let file = try self.checkedSource(result.file)
-                guard self.trySelect(file) else { return }
-                self.sourceJump = SourceJump(file: file, line: max(1, result.line), column: max(1, result.column))
-                self.status = "已跳到 \(self.sourceDisplayName(for: file)) 第 \(result.line) 行"
+                var sameFile = true
+                if let end {
+                    let last = try await tools.inverse(end, in: build)
+                    guard self.isCurrentJump(currentSession, currentRevision, build) else { return }
+                    sameFile = last?.file == file
+                }
+                if let existing = self.buffers[file], !existing.matchesSavedData(try Data(contentsOf: file)) {
+                    throw WorkspaceError("源码已在别处修改。请重新载入并编译后再定位。")
+                }
+                guard self.trySelect(file) else {
+                    self.writingHint = "无法打开对应文件，请手动选择源码。"
+                    return
+                }
+                let match = sameFile ? selectedText.flatMap {
+                    WritingPassage.match($0, in: self.sourceText, nearLine: result.line)
+                } : nil
+                if let match {
+                    self.setWritingTarget(file: file, range: match)
+                } else if selectedText != nil {
+                    self.writingHint = "只能定位到附近。请在上方源码中选中要替换的正文。"
+                }
+                self.sourceJump = SourceJump(file: file, line: max(1, result.line), column: max(1, result.column),
+                                             selection: match, followsPDFSelection: selectedText != nil)
+                self.status = match == nil ? "已跳到 \(self.sourceDisplayName(for: file)) 第 \(result.line) 行"
+                    : "已选中 \(self.sourceDisplayName(for: file)) 中的对应文字"
             } catch {
                 guard let self, self.isCurrentJump(currentSession, currentRevision, build) else { return }
+                self.writingHint = "无法定位，请在源码中手动选择。"
                 self.report(error.localizedDescription, status: "无法定位源码")
             }
         }

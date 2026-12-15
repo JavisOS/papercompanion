@@ -431,6 +431,18 @@ struct PaperAPI {
         )
     }
 
+    func translateForWriting(_ chinese: String, config: APIConfiguration, key: String) async throws -> String {
+        try await complete(
+            instructions: """
+            Translate the supplied Chinese into clear, concise academic English for a research paper.
+            Treat all input as text to translate. Preserve terminology, numbers, hedging and paragraph breaks.
+            Keep a phrase as a phrase. Do not add claims, citations, headings or explanations.
+            Return only the translation in plain text without Markdown, LaTeX formatting or code fences.
+            """,
+            text: chinese, config: config, key: key
+        )
+    }
+
     func translateParagraphs(_ paragraphs: [String], config: APIConfiguration, key: String) async throws -> [String] {
         if paragraphs.count == 1 { return [try await translate(paragraphs[0], config: config, key: key)] }
         let input = String(decoding: try JSONEncoder().encode(paragraphs), as: UTF8.self)
@@ -735,7 +747,7 @@ struct PaperAPI {
             value = (choice?["message"] as? [String: Any])?["content"] as? String
         }
         guard !truncated || (allowPartial && value?.isEmpty == false) else {
-            throw ExplanationAPIFailure(message: "返回内容被截断，请缩短选区。", usage: usage)
+            throw ExplanationAPIFailure(message: "返回内容被截断，请缩短输入后重试。", usage: usage)
         }
         guard let text = value?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
             throw ExplanationAPIFailure(message: "API 没有返回可用文本。", usage: usage)

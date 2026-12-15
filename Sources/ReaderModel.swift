@@ -1179,6 +1179,19 @@ final class PDFSelectionTranslator: ObservableObject {
 
     func retranslate() { scheduleTranslation(debounce: false) }
 
+    // A writing request is explicit and independent of the PDF selection and its translation mode.
+    func translateForWriting(_ chinese: String) async throws -> String {
+        try Task.checkCancellation()
+        let text = chinese.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { throw ReaderError.message("请输入要翻译的中文。") }
+        guard text.count <= 14_000 else { throw ReaderError.message("中文内容过长，请分段翻译。") }
+        let config = preferences.api
+        let key = try settings.requiredKey(config)
+        let english = try await api.translateForWriting(text, config: config, key: key)
+        try Task.checkCancellation()
+        return english
+    }
+
     func runLocal(_ session: TranslationSession) async {
         guard let job = localJob, activeJobID == job.id else { return }
         localJob = nil

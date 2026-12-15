@@ -1,0 +1,144 @@
+import AppKit
+import Foundation
+
+/// One explicit selection in one revision. A fresh range at the same offsets in a
+/// different project, file or revision cannot receive a pending translation.
+struct WritingTarget: Equatable {
+    let session: UUID
+    let revision: Int
+    let file: URL
+    let range: NSRange
+    let original: String
+    let line: Int
+    let column: Int
+    let context: String
+
+    var replacesText: Bool { range.length != 0 }
+
+    init?(session: UUID, revision: Int, file: URL, text: String, range: NSRange) {
+        guard ["tex", "ltx"].contains(file.pathExtension.lowercased()),
+              let indices = Range(range, in: text) else { return nil }
+        let selected = String(text[indices])
+        // Never silently discard TeX commands, comments, alignment or math delimiters.
+        let plain = selected.replacingOccurrences(of: #"\\[%&#$_]"#, with: "", options: .regularExpression)
+        guard plain.rangeOfCharacter(from: CharacterSet(charactersIn: #"\{}$%&#_^~"#)) == nil,
+              !text[..<indices.lowerBound].hasSuffix("\\") else { return nil }
+        self.session = session
+        self.revision = revision
+        self.file = file
+        self.range = range
+        original = selected
+        let string = text as NSString
+        let cursor = SourceCursor(in: string, at: range.location)
+        line = cursor.line
+        column = cursor.column
+        if range.length == 0 {
+            context = String(text[..<indices.lowerBound].suffix(24)) + "▏" + String(text[indices.upperBound...].prefix(24))
+        } else {
+            context = selected
+        }
+    }
+
+    func replacement(for english: String, in source: String) -> String {
+        var clean = english.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        if source.contains("\r\n") { clean = clean.replacingOccurrences(of: "\n", with: "\r\n") }
+        var escaped = ""
+        for character in clean.unicodeScalars {
+            switch character {
+            case "%", "&", "$", "#", "_", "{", "}": escaped += "\\" + String(character)
+            case "\\": escaped += #"\textbackslash{}"#
+            case "~": escaped += #"\textasciitilde{}"#
+            case "^": escaped += #"\textasciicircum{}"#
+            default: escaped.unicodeScalars.append(character)
+            }
+        }
+        guard !escaped.isEmpty else { return "" }
+        if replacesText && !original.allSatisfy(\.isWhitespace) {
+            let start = original.prefix(while: \.isWhitespace)
+            let end = original.reversed().prefix(while: \.isWhitespace).reversed()
+            return String(start) + escaped + String(end)
+        }
+        // When inserting a sentence between English words, keep it from
+        // running into the surrounding text. Do not move existing punctuation.
+        if !replacesText, let indices = Range(range, in: source) {
+            let left = source[..<indices.lowerBound].last
+            let right = source[indices.upperBound...].first
+            if let left, left.isLetter || left.isNumber || ".!?,:;)".contains(left),
+               let first = clean.first, first.isLetter || first.isNumber {
+                escaped = " " + escaped
+            }
+            if let right, right.isLetter || right.isNumber,
+               let last = clean.last, last.isLetter || last.isNumber || ".!?,:;)".contains(last) {
+                escaped += " "
+            }
+        }
+        return escaped
+    }
+}
+
+@MainActor
+final class WritingEditorConnection {
+    weak var editor: NSTextView?
+    var file: URL?
+
+    func replace(_ target: WritingTarget, in source: String, with replacement: String) throws {
+        guard !replacement.isEmpty, file == target.file,
+              let editor, let window = editor.window, editor.isEditable,
+              (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true,
+              !editor.hasMarkedText(), editor.string.utf8.elementsEqual(source.utf8),
+              editor.selectedRanges.count == 1, editor.selectedRange() == target.range,
+              window.makeFirstResponder(editor), editor.selectedRange() == target.range else {
+            throw WritingEditError("源码或选区已变化。请重新选择写入位置。")
+        }
+        // Use the same NSTextView edit path as typing, so a single ⌘Z undoes the
+        // whole replacement and the normal save/build/history policies still apply.
+        editor.breakUndoCoalescing()
+        editor.insertText(replacement, replacementRange: target.range)
+        editor.breakUndoCoalescing()
+        editor.scrollRangeToVisible(editor.selectedRange())
+    }
+}
+
+struct WritingEditError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+struct SourceCursor: Equatable {
+    let line: Int
+    let column: Int
+
+    init(line: Int, column: Int) {
+        self.line = line
+        self.column = column
+    }
+
+    init(in text: NSString, at location: Int) {
+        let index = min(max(location, 0), text.length)
+        var line = 1
+        var start = 0
+        while start < index {
+            let range = text.lineRange(for: NSRange(location: start, length: 0))
+            let end = NSMaxRange(range)
+            guard end <= index && range.length > 0,
+                  text.rangeOfCharacter(from: .newlines, options: .backwards, range: range).location != NSNotFound else { break }
+            start = end
+            line += 1
+        }
+        self.init(line: line, column: index - start + 1)
+    }
+
+    func range(in text: NSString) -> NSRange {
+        var start = 0
+        for _ in 1..<max(line, 1) {
+            guard start < text.length else { break }
+            start = NSMaxRange(text.lineRange(for: NSRange(location: start, length: 0)))
+        }
+        var contentsEnd = start
+        text.getLineStart(nil, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: start, length: 0))
+        let offset = min(start + max(column - 1, 0), contentsEnd)
+        return NSRange(location: offset, length: 0)
+    }
+}

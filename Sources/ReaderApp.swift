@@ -1315,7 +1315,7 @@ struct APISettings: View {
 
             Text("密钥保存在 macOS 钥匙串，退出后仍会保留。需要授权时，点「授权已保存的密钥」。在系统提示中选择「始终允许」，同一版本下次打开时可以继续使用。")
                 .font(.system(size: 12)).foregroundStyle(.secondary)
-            Text("API 翻译发送选区，自动分类发送标题和开头的文字片段。手动识别词汇时，会发送正文摘录或选区。")
+            Text("英译中发送选区，中译英只发送你输入的文字。自动分类发送标题和开头的文字片段。手动识别词汇时，会发送正文摘录或选区。")
                 .font(.system(size: 12)).foregroundStyle(.secondary)
             if !result.isEmpty {
                 Text(result).font(.system(size: 12))
