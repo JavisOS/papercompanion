@@ -15,6 +15,7 @@
 
 ## 阅读论文
 
+- 阅读区和写作区的面板标签、翻译模式都能直接点击，或按住左右拖动。松手时才切换，拖出切换条松手可取消。经过「API」不会发起请求。
 - 打开文字可选中的 PDF，选中英语段落，右侧会显示翻译。扫描件需要先添加 OCR 文本层。
 - 导入时可仅本次阅读、存入论文库，或存入并通过 API 自动分类。
 - 使用高亮、下划线和笔记记录重点。可导出带批注的 PDF 副本。
@@ -91,7 +92,7 @@ xcrun swiftc -module-cache-path "$test_directory/module-cache" \
 
 单词本、PDF 取词和手动识别的回归测试使用合成 PDF 和模拟接口，可运行 `bash scripts/check-vocabulary.sh`。测试不会向外部服务发送请求。
 
-运行 `bash scripts/check-writing.sh` 可检查环境检测、安装流程、中译英模拟接口、选区匹配、写入保护和多文件同步。安装测试使用模拟数据，不下载或安装 MacTeX。工作区测试会在临时目录编译示例论文，需要 `latexmk`、`pdflatex` 和 `synctex`。
+运行 `bash scripts/check-writing.sh` 可检查玻璃切换条的拖动位置和取消范围、环境检测、安装流程、中译英模拟接口、选区匹配、写入保护和多文件同步。安装测试使用模拟数据，不下载或安装 MacTeX。工作区测试会在临时目录编译示例论文，需要 `latexmk`、`pdflatex` 和 `synctex`。
 
 ## 发布更新
 

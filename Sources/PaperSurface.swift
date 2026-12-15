@@ -50,8 +50,8 @@ struct PaperToolbarCircle<Content: View>: ToolbarContent {
     }
 }
 
-/// One shared glass surface. Only the selection moves, so adjacent segments
-/// don't stack glass layers or change the layout as the user switches tabs.
+/// Only the released choice is bound to the model. A panel change can clear a
+/// PDF selection or start a translation, so previews must stay local.
 struct PaperGlassPicker<Choice: Hashable>: View {
     let label: String
     let choices: [Choice]
@@ -59,54 +59,53 @@ struct PaperGlassPicker<Choice: Hashable>: View {
     let title: KeyPath<Choice, String>
     var compact = false
 
-    @Namespace private var track
+    @GestureState private var contact: DragGesture.Value?
     @FocusState private var focus: Choice?
     @ViewState private var hovered: Choice?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.colorScheme) private var scheme
     @Environment(\.layoutDirection) private var direction
 
+    private var solid: Bool { reduceTransparency || contrast == .increased }
+
     var body: some View {
-        HStack(spacing: 0) {
-            ForEach(choices, id: \.self) { choice in
-                let selected = selection == choice
-                Button {
-                    if !selected { selection = choice }
-                } label: {
-                    Text(choice[keyPath: title])
-                        .font(.system(size: compact ? 12 : 13, weight: selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.8))
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: compact ? 23 : 28)
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .background {
-                    if selected {
-                        Capsule()
-                            .fill(Color.white.opacity(scheme == .dark ? 0.22 : 0.85))
-                            .overlay {
-                                Capsule().strokeBorder(contrast == .increased ? Color.primary : Color.primary.opacity(0.12))
-                            }
-                            .shadow(color: .black.opacity(0.13), radius: 2, y: 1)
-                            .matchedGeometryEffect(id: "selection", in: track)
-                    } else if hovered == choice {
-                        Capsule().fill(Color.primary.opacity(0.07))
+        GeometryReader { proxy in
+            let track = GlassTrack(width: proxy.size.width, height: proxy.size.height,
+                                   count: choices.count, rightToLeft: direction == .rightToLeft)
+            let preview = contact.flatMap { track.target(at: $0.location) }
+            let index = preview ?? choices.firstIndex(of: selection) ?? 0
+            ZStack {
+                Capsule()
+                    .fill(solid ? AnyShapeStyle(.background) : AnyShapeStyle(.thinMaterial))
+                    .overlay { Capsule().fill(Color.primary.opacity(scheme == .dark ? 0.075 : 0.055)) }
+                    .overlay { Capsule().strokeBorder(Color.primary.opacity(solid ? 0.35 : 0.10)) }
+                lens(track: track, index: index, pressed: preview != nil)
+                HStack(spacing: 0) {
+                    ForEach(choices, id: \.self) { choice in
+                        segment(choice, highlighted: choices[index] == choice)
                     }
                 }
-                .onHover { inside in
-                    if inside { hovered = choice }
-                    else if hovered == choice { hovered = nil }
-                }
-                .focused($focus, equals: choice)
-                .accessibilityAddTraits(selected ? .isSelected : [])
+                .padding(GlassTrack.inset)
+            }
+            .overlay {
+                // One pointer handler for a click and a scrub. The buttons
+                // underneath continue to own keyboard and VoiceOver actions.
+                Color.clear
+                    .contentShape(Capsule())
+                    .gesture(pointerGesture(track))
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let point):
+                            hovered = track.target(at: point).map { choices[$0] }
+                        case .ended: hovered = nil
+                        }
+                    }
+                    .accessibilityHidden(true)
             }
         }
-        .padding(3)
-        .paperGlass(cornerRadius: compact ? 14.5 : 17)
-        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: selection)
+        .frame(height: (compact ? 23 : 28) + 2 * GlassTrack.inset)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(label)
         .onKeyPress(keys: [.leftArrow, .rightArrow]) { press in
@@ -118,10 +117,79 @@ struct PaperGlassPicker<Choice: Hashable>: View {
             let next = start + (forward ? 1 : -1)
             if choices.indices.contains(next) {
                 self.focus = choices[next]
-                if choices[next] != selection { selection = choices[next] }
+                choose(choices[next])
             }
             return .handled
         }
+    }
+
+    private func choose(_ choice: Choice) {
+        guard choice != selection else { return }
+        selection = choice
+    }
+
+    private func pointerGesture(_ track: GlassTrack) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .local)
+            .updating($contact) { value, state, _ in state = value }
+            .onEnded { value in
+                guard let index = track.target(at: value.location) else { return }
+                choose(choices[index])
+            }
+    }
+
+    private func segment(_ choice: Choice, highlighted: Bool) -> some View {
+        Button { choose(choice) } label: {
+            Text(choice[keyPath: title])
+                .font(.system(size: compact ? 12 : 13, weight: highlighted ? .semibold : .medium))
+                .foregroundStyle(Color.primary.opacity(highlighted || solid ? 1 : 0.8))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background {
+                    if contact == nil, !highlighted, hovered == choice {
+                        Capsule().fill(Color.primary.opacity(0.07))
+                    }
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .focused($focus, equals: choice)
+        .accessibilityAddTraits(selection == choice ? .isSelected : [])
+    }
+
+    private func lens(track: GlassTrack, index: Int, pressed: Bool) -> some View {
+        let lifted = pressed && !reduceMotion
+        let center = track.center(of: index)
+        let point = lifted ? contact?.location : nil
+        let x = point.map { track.position(at: $0) } ?? center
+        let progress = x / max(1, track.width)
+        let stretch = min(1, 2 * abs(x - center) / max(1, track.slotWidth))
+        let height = track.height - 2 * GlassTrack.inset
+        let shape = Capsule()
+
+        // A single glass lens over a material track. Its rim catches the light
+        // as it crosses the gaps. Only lift and settling use a spring.
+        return Color.clear
+            .frame(width: track.slotWidth, height: height)
+            .paperGlass(cornerRadius: height / 2, interactive: true)
+            .overlay {
+                shape.fill(Color.white.opacity(scheme == .dark ? 0.16 : 0.55))
+                if lifted && !solid {
+                    shape.strokeBorder(
+                        RadialGradient(colors: [.white.opacity(0.85), .white.opacity(0.12)],
+                                       center: UnitPoint(x: 1 - progress, y: 0.1),
+                                       startRadius: 0, endRadius: track.slotWidth * 0.74),
+                        lineWidth: 1.2
+                    )
+                } else {
+                    shape.strokeBorder(Color.primary.opacity(solid ? 0.65 : 0.10))
+                }
+            }
+            .shadow(color: .black.opacity(lifted ? 0.22 : 0.10), radius: lifted ? 4 : 1.5, y: lifted ? 2 : 1)
+            .scaleEffect(x: lifted ? 1.04 + 0.08 * stretch : 1, y: lifted ? 1.14 - 0.06 * stretch : 1)
+            .position(x: x, y: track.height / 2)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: pressed)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: selection)
+            .allowsHitTesting(false)
     }
 }
 
