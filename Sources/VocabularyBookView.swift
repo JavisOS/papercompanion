@@ -38,6 +38,7 @@ struct VocabularyBookView: View {
             }
         }
         .frame(minWidth: 680, minHeight: 500)
+        .paperCanvas()
         .alert("移除这个词条？", isPresented: Binding(
             get: { removal != nil }, set: { if !$0 { removal = nil } }
         ), presenting: removal) { entry in
@@ -70,12 +71,13 @@ struct VocabularyBookView: View {
                 Button("开始练习") {
                     practice = book.reviewQueue(dueOnly: dueOnly).map(\.id).shuffled()
                 }
-                .buttonStyle(.borderedProminent)
+                .paperAction(primary: true)
                 .disabled(dueOnly ? due.isEmpty : learning.isEmpty)
                 .help("只练习尚未掌握的词条。选择「全部学习中」可提前复习。")
             }
-            .padding(15)
-            Divider()
+            .padding(.horizontal, 14).padding(.vertical, 9)
+            .paperGlass(cornerRadius: 19)
+            .padding(10)
             HSplitView {
                 sidebar(visible, now: now).frame(minWidth: 200, idealWidth: 245, maxWidth: 330)
                 Group {

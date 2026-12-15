@@ -11,6 +11,8 @@ check() {
         "scripts/check-writing-$test.swift" "$@"
     "$scratch/$test"
 }
+PAPERCOMPANION_QA_NO_TEX=1 check setup -DQA Sources/{LatexToolchain,ForwardSyncRefinement}.swift
+PAPERCOMPANION_QA_NO_TEX=1 check installer -DQA Sources/{LatexInstaller,LatexToolchain,ForwardSyncRefinement}.swift
 check passage Sources/WritingPassage.swift
 check sentence Sources/WritingSentence.swift
 check workspace Sources/{WritingWorkspaceModel,WritingReplacement,WritingPassage,WritingHistory,WritingProjectItem,LatexToolchain,ForwardSyncRefinement}.swift

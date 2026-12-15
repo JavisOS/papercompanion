@@ -100,14 +100,20 @@ actor LatexToolchain {
 
     deinit { try? FileManager.default.removeItem(at: scratch) }
 
+    /// Recheck on demand so finishing installation does not require an app restart.
+    nonisolated static func missingTools(for engine: LatexEngine) -> [String] {
+        LatexToolSearch.installed.missingTools(for: engine)
+    }
+
     func compile(engine: LatexEngine) async throws -> LatexBuild {
         let startedAt = Date()
         guard !compiling else { throw LatexToolError.message("上一轮 LaTeX 编译仍在运行。") }
         compiling = true
         defer { compiling = false }
 
-        let latexmk = try Self.tool("latexmk")
-        let engineBin = try Self.tool(engine.commandName).deletingLastPathComponent()
+        let tools = LatexToolSearch.installed
+        let latexmk = try tools.tool("latexmk")
+        let engineBin = try tools.tool(engine.commandName).deletingLastPathComponent()
         let work: URL
         if let existing = workDirectories[engine] {
             work = existing
@@ -123,7 +129,7 @@ actor LatexToolchain {
         ]
         let result: CommandResult
         do {
-            result = try await run(latexmk, arguments, preferredBin: engineBin, timeout: .seconds(180), tail: true)
+            result = try await run(latexmk, arguments, tools: tools, preferredBin: engineBin, timeout: .seconds(180), tail: true)
         } catch {
             // A cancelled process may have left an incomplete set of auxiliary files.
             workDirectories.removeValue(forKey: engine)
@@ -161,12 +167,13 @@ actor LatexToolchain {
     func forward(_ source: LatexSourceLocation, in build: LatexBuild, sourceText: String? = nil) async throws -> LatexPDFLocation? {
         let file = source.file.standardizedFileURL.resolvingSymlinksInPath()
         guard source.line > 0, isProjectSource(file) else { return nil }
-        let synctex = try Self.tool("synctex")
+        let tools = LatexToolSearch.installed
+        let synctex = try tools.tool("synctex")
         var paths = build.sourcePaths[file.path, default: []]
         if !paths.contains(file.path) { paths.append(file.path) }
         for path in paths {
             let input = "\(source.line):\(max(0, source.column)):\(path)"
-            let result = try await run(synctex, ["view", "-i", input, "-o", build.pdfURL.path], timeout: .seconds(10))
+            let result = try await run(synctex, ["view", "-i", input, "-o", build.pdfURL.path], tools: tools, timeout: .seconds(10))
             let anchors = Self.syncRecords(in: result.output).compactMap { record -> ForwardSyncRefinement.Anchor? in
                 guard let page = record["Page"].flatMap(Int.init), page > 0,
                       let x = record["x"].flatMap(Double.init), x.isFinite,
@@ -194,9 +201,10 @@ actor LatexToolchain {
 
     func inverse(_ location: LatexPDFLocation, in build: LatexBuild) async throws -> LatexSourceLocation? {
         guard location.page > 0, location.x.isFinite, location.y.isFinite else { return nil }
-        let synctex = try Self.tool("synctex")
+        let tools = LatexToolSearch.installed
+        let synctex = try tools.tool("synctex")
         let output = "\(location.page):\(location.x):\(location.y):\(build.pdfURL.path)"
-        let result = try await run(synctex, ["edit", "-o", output], timeout: .seconds(10))
+        let result = try await run(synctex, ["edit", "-o", output], tools: tools, timeout: .seconds(10))
         for record in Self.syncRecords(in: result.output) {
             guard let path = record["Input"], !path.isEmpty,
                   let line = record["Line"].flatMap(Int.init), line > 0,
@@ -279,6 +287,7 @@ actor LatexToolchain {
     private func run(
         _ executable: URL,
         _ arguments: [String],
+        tools: LatexToolSearch,
         preferredBin: URL? = nil,
         timeout: Duration,
         tail: Bool = false
@@ -301,7 +310,7 @@ actor LatexToolchain {
         process.standardError = output
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = ([preferredBin?.path, executable.deletingLastPathComponent().path].compactMap { $0 }
-            + Self.toolPaths).joined(separator: ":")
+            + tools.directories).joined(separator: ":")
         environment["LC_ALL"] = "C"
         environment.removeValue(forKey: "SYNCTEX_EDITOR")
         environment.removeValue(forKey: "SYNCTEX_VIEWER")
@@ -344,18 +353,59 @@ actor LatexToolchain {
         let summary = truncated ? "（日志前段已省略）\n" + text : text
         return CommandResult(output: summary, status: process.terminationStatus)
     }
+}
 
-    private static var toolPaths: [String] {
-        let inherited = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":")
-            .map(String.init).filter { $0.hasPrefix("/") }
-        return ["/Library/TeX/texbin", "/opt/homebrew/bin", "/usr/local/bin"] + inherited + ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+/// Use the same fixed search roots for detection, execution and latexmk's
+/// children. Neither the project directory nor the launching shell's PATH is trusted.
+struct LatexToolSearch: Sendable {
+    let directories: [String]
+
+    static var installed: Self {
+#if QA
+        if ProcessInfo.processInfo.environment["PAPERCOMPANION_QA_NO_TEX"] == "1" {
+            return Self(directories: [])
+        }
+#endif
+        let paths = ["/Library/TeX/texbin", "/opt/homebrew/bin", "/usr/local/bin",
+                     "/opt/homebrew/opt/texlive/bin", "/usr/local/opt/texlive/bin", "/opt/local/bin"]
+        return Self(directories: paths + texLivePaths(in: "/usr/local/texlive") + ["/usr/bin", "/bin", "/usr/sbin", "/sbin"])
     }
 
-    private static func tool(_ name: String) throws -> URL {
-        for directory in toolPaths {
-            let url = URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent(name)
-            if FileManager.default.isExecutableFile(atPath: url.path) { return url }
+    static func texLivePaths(in root: String) -> [String] {
+        let installed = (try? FileManager.default.contentsOfDirectory(atPath: root)) ?? []
+        let releases = installed.filter { $0.range(of: #"^[0-9]{4}(?:basic)?\z"#, options: .regularExpression) != nil }
+            .sorted { lhs, rhs in
+                let a = lhs.prefix(4), b = rhs.prefix(4)
+                return a == b ? lhs.count < rhs.count : a > b
+            }
+#if arch(arm64)
+        let native = "arm64-darwin"
+#else
+        let native = "x86_64-darwin"
+#endif
+        return releases.flatMap { release in
+            ["universal-darwin", native].map { "\(root)/\(release)/bin/\($0)" }
         }
+    }
+
+    func missingTools(for engine: LatexEngine) -> [String] {
+        ["latexmk", engine.commandName, "synctex"].filter { executable($0) == nil }
+    }
+
+    private func executable(_ name: String) -> URL? {
+        for directory in directories {
+            let url = URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent(name, isDirectory: false)
+            // Check the target but retain the symlink name. TeX uses argv[0]
+            // to distinguish pdflatex from pdftex, among other formats.
+            var info = stat()
+            if stat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+               FileManager.default.isExecutableFile(atPath: url.path) { return url }
+        }
+        return nil
+    }
+
+    func tool(_ name: String) throws -> URL {
+        if let url = executable(name) { return url }
         throw LatexToolError.message("找不到 \(name)。请安装 MacTeX 或 BasicTeX，并确认包含所选编译器、latexmk 和 SyncTeX。")
     }
 }

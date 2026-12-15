@@ -202,7 +202,7 @@ struct WritingDraftPane: View {
         }
         .font(.system(size: 12))
         .padding(.horizontal, 12).padding(.vertical, 10)
-        .background(.windowBackground)
+        .background(.thinMaterial)
         .background {
             if let id = draft.local {
                 Color.clear.id(id)
@@ -299,8 +299,8 @@ struct WritingDraftPane: View {
     private func textBox(_ value: Binding<String>, label: String, english: Bool) -> some View {
         DraftEditor(text: value, label: label, field: english ? englishField : chineseField)
             .frame(minHeight: 42, idealHeight: 90, maxHeight: .infinity)
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(.quaternary))
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.quaternary).allowsHitTesting(false))
     }
 
     private var footer: some View {
@@ -335,7 +335,7 @@ struct WritingDraftPane: View {
                     draft.clear()
                 } catch { draft.error = error.localizedDescription }
             }
-            .buttonStyle(.borderedProminent)
+            .paperAction(primary: true)
             .disabled(!draft.hasEnglish || draft.inputChanged || draft.request != nil || retarget || changedMarkers || problem != nil || target == nil)
         }
         .font(.caption)

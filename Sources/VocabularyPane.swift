@@ -43,7 +43,7 @@ struct VocabularyPane: View {
             }
             .buttonStyle(.borderless)
             .padding(.horizontal, 13).padding(.vertical, 10)
-            .background(Color(nsColor: .controlBackgroundColor))
+            .background(.thinMaterial)
             Divider()
 
             ScrollView {

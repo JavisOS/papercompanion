@@ -15,7 +15,9 @@ struct PaperHelpView: View {
         NavigationSplitView {
             VStack(spacing: 8) {
                 TextField("搜索帮助", text: $query)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .paperGlass(cornerRadius: 15)
                     .padding([.horizontal, .top], 10)
                 List(selection: $selection) {
                     ForEach(matches) { topic in
@@ -38,13 +40,14 @@ struct PaperHelpView: View {
             selection = matches.first
         }
         .frame(minWidth: 630, minHeight: 420)
+        .paperCanvas()
     }
 
     private func article(_ topic: PaperHelpTopic) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 19) {
-                Text(topic.title)
-                    .font(.system(size: 26, weight: .semibold))
+                Label(topic.title, systemImage: topic.icon)
+                    .font(.system(size: 25, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
                 ExplanationMarkdown(text: topic.body)
                     .font(.system(size: 14))

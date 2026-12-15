@@ -42,7 +42,11 @@
 
 ## 编辑 LaTeX
 
-安装 MacTeX，或为 BasicTeX 补装 `latexmk`、SyncTeX 和你要用的 `pdflatex` 或 `xelatex`，以及项目依赖的宏包。然后在纸间打开项目文件夹或主 `.tex` 文件。项目有 `main.tex` 时会优先选择它，也可以手动选择主文件。
+第一次写论文，打开「写作工作区」。如果电脑上缺少编译工具，点「一键安装 LaTeX」。纸间会下载完整的 MacTeX（约 6.9 GB），校验 SHA-512 和安装包签名，再打开 macOS 安装器。按系统提示完成安装，回到纸间，已打开的项目会自动重新编译。下载慢可以取消后换个镜像。只读 PDF 无需安装。
+
+已有 MacTeX 或 BasicTeX 的用户可以点「LaTeX 环境」查看缺少哪些工具，再点「重新检测」。编译需要 `latexmk`、所选的 `pdflatex` 或 `xelatex` 和项目依赖的宏包。双向定位还需要 SyncTeX。
+
+打开项目文件夹或主 `.tex` 文件。有 `main.tex` 时会优先选择它，也可以手动选择主文件。文件栏默认隐藏编译辅助文件，点顶部的筛选按钮可以重新显示。
 
 - 按住 Control 点击源码或 PDF，可以在两者间跳转。遇到公式、重复文字等歧义，位置可能只精确到附近行。
 - 右栏切到「中译英」，在 PDF 里单击一句或拖选英文，纸间会尝试打开对应的子文件并选中源码。也可以在源码中选中文字或放置光标。无法确定选区时，纸间会提示手动选择。上下拖动分隔线可调整源码和中译英面板的比例，切换标签后仍会保留。
@@ -87,7 +91,7 @@ xcrun swiftc -module-cache-path "$test_directory/module-cache" \
 
 单词本、PDF 取词和手动识别的回归测试使用合成 PDF 和模拟接口，可运行 `bash scripts/check-vocabulary.sh`。测试不会向外部服务发送请求。
 
-运行 `bash scripts/check-writing.sh` 可检查中译英模拟接口、选区匹配、写入保护和多文件同步。测试会在临时目录编译示例论文，需要 `latexmk`、`pdflatex` 和 `synctex`。
+运行 `bash scripts/check-writing.sh` 可检查环境检测、安装流程、中译英模拟接口、选区匹配、写入保护和多文件同步。安装测试使用模拟数据，不下载或安装 MacTeX。工作区测试会在临时目录编译示例论文，需要 `latexmk`、`pdflatex` 和 `synctex`。
 
 ## 发布更新
 

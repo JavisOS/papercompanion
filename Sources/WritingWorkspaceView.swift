@@ -14,6 +14,9 @@ struct WritingWorkspaceView: View {
     @ObservedObject var model: WritingWorkspaceModel
     @ObservedObject var translation: PDFSelectionTranslator
     let book: VocabularyBook
+    @ObservedObject var setup: LatexInstaller
+    @ViewState private var showSetup = false
+    @AppStorage("writingShowsBuildFiles") private var showBuildFiles = false
     @ViewState private var pane = Pane.source
     @ViewState private var expandedFolders: Set<URL> = []
     @ViewState private var settingsVisible = false
@@ -28,20 +31,44 @@ struct WritingWorkspaceView: View {
     var body: some View {
         Group {
             if model.projectFolder == nil, model.errorMessage == nil {
-                ContentUnavailableView {
-                    Label("打开 LaTeX 项目", systemImage: "curlybraces.square")
-                } description: {
-                    Text("打开 LaTeX 项目文件夹，在同一个窗口中修改源码、预览 PDF 和翻译选区。")
-                } actions: {
-                    Button("打开项目文件夹…") { model.pickProject() }
-                        .buttonStyle(.borderedProminent)
+                HStack(spacing: 36) {
+                    VStack(spacing: 13) {
+                        Image(systemName: "curlybraces.square")
+                            .font(.system(size: 44, weight: .medium))
+                            .foregroundStyle(Color.accentColor.gradient)
+                            .frame(width: 90, height: 90)
+                            .paperGlass(cornerRadius: 28)
+                            .padding(.bottom, 8)
+                        Text("打开 LaTeX 项目").font(.system(size: 26, weight: .semibold))
+                        Text("选择项目文件夹或主 .tex 文件，\n一边改源码，一边看 PDF。")
+                            .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                        Button("打开项目文件夹…") { model.pickProject() }
+                            .paperAction(primary: true).controlSize(.large).padding(.top, 8)
+                        if setup.missing.isEmpty && !setup.busy {
+                            Label("LaTeX 已就绪", systemImage: "checkmark.circle.fill")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    }.frame(width: 360)
+                    if !setup.missing.isEmpty || setup.busy { setupPanel }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 workspace
             }
         }
+        .paperCanvas()
         .navigationTitle(model.projectFolder?.lastPathComponent ?? "写作工作区")
         .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button("LaTeX 环境", systemImage: setup.missing.isEmpty ? "checkmark.circle" : "arrow.down.circle") {
+                    checkInstallation()
+                    showSetup = true
+                }
+                .help("检测或安装 LaTeX")
+                .popover(isPresented: $showSetup) {
+                    LatexSetupView(setup: setup, recheck: checkInstallation).frame(width: 338)
+                }
+            }
             ToolbarItemGroup(placement: .primaryAction) {
                 VocabularyBookButton()
                 Button("打开 LaTeX 项目…", systemImage: "folder") { model.pickProject() }
@@ -82,6 +109,17 @@ struct WritingWorkspaceView: View {
         .translationTask(translation.localConfiguration) { session in
             await translation.runLocal(session)
         }
+        .onChange(of: model.engine, initial: true) { _, engine in setup.refresh(for: engine) }
+        .onChange(of: model.buildLog) { _, _ in checkInstallation() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            checkInstallation()
+        }
+        .task(id: setup.phase == .waiting) {
+            while setup.phase == .waiting && !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                if NSApp.isActive { checkInstallation() }
+            }
+        }
         .onChange(of: model.projectFolder) { _, _ in
             expandedFolders = []
             revealSelectedFile()
@@ -105,6 +143,19 @@ struct WritingWorkspaceView: View {
         }
     }
 
+    private var setupPanel: some View {
+        LatexSetupView(setup: setup, recheck: checkInstallation)
+            .paperGlass(cornerRadius: 24)
+    }
+
+    private func checkInstallation() {
+        let wasMissingCompiler = setup.requiresCompiler
+        setup.refresh(for: model.engine)
+        if wasMissingCompiler, !setup.requiresCompiler, model.mainFile != nil, !model.isBuilding {
+            model.buildNow()
+        }
+    }
+
     private var workspace: some View {
         VStack(spacing: 0) {
             HSplitView {
@@ -121,9 +172,17 @@ struct WritingWorkspaceView: View {
                     }
                     Divider()
                     ZStack {
-                        WritingPDFCanvas(model: model, translator: translation, translatesSelection: pane == .translation,
-                                         followsSelection: pane.showsSource, selectsSentences: pane == .writing)
-                        if model.document == nil {
+                        if model.document != nil {
+                            WritingPDFCanvas(model: model, translator: translation, translatesSelection: pane == .translation,
+                                             followsSelection: pane.showsSource, selectsSentences: pane == .writing)
+                        } else if setup.requiresCompiler || setup.busy {
+                            GeometryReader { proxy in
+                                ScrollView {
+                                    setupPanel.padding(14)
+                                        .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                                }
+                            }
+                        } else {
                             ContentUnavailableView(
                                 model.isBuilding ? "正在生成 PDF…" : "等待 PDF 预览",
                                 systemImage: "doc.richtext",
@@ -132,8 +191,8 @@ struct WritingWorkspaceView: View {
                             .allowsHitTesting(false)
                         }
                     }
-                    .frame(maxHeight: .infinity)
-                    .background(Color(nsColor: .underPageBackgroundColor))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .paperCanvas()
                 }
                 .frame(minWidth: 340, idealWidth: 624, maxWidth: .infinity, maxHeight: .infinity)
 
@@ -148,6 +207,8 @@ struct WritingWorkspaceView: View {
                         .pickerStyle(.segmented)
                         .labelsHidden()
                         .frame(maxWidth: 276)
+                        .padding(3)
+                        .paperGlass(cornerRadius: 13)
                         Spacer()
                         if pane != .source {
                             Button("API 设置", systemImage: "gearshape") { settingsVisible = true }
@@ -156,7 +217,6 @@ struct WritingWorkspaceView: View {
                                 .help("API 设置")
                         }
                     }
-                    Divider()
                     ZStack(alignment: .topLeading) {
                         WritingSplit(showsDraft: pane == .writing) {
                             sourcePane
@@ -174,18 +234,18 @@ struct WritingWorkspaceView: View {
                                 selectionHint: "在中间的 PDF 里选中英文，中文会显示在这里。"
                             )
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                            .background(.windowBackground)
+                            .paperCanvas()
                         } else if pane == .vocabulary {
                             VocabularyPane(discovery: translation.vocabulary, book: book,
                                            configuration: translation.preferences.api,
                                            source: model.document == nil ? nil : model.projectFolder?.lastPathComponent,
                                            openSettings: { settingsVisible = true })
                                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                                .background(.windowBackground)
+                                .paperCanvas()
                         }
                     }
                 }
-                .frame(minWidth: 325, idealWidth: 485, maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minWidth: 350, idealWidth: 485, maxWidth: .infinity, maxHeight: .infinity)
             }
             Divider()
             if let error = model.errorMessage {
@@ -213,8 +273,12 @@ struct WritingWorkspaceView: View {
             HStack(spacing: 10) {
                 if model.isBuilding { ProgressView().controlSize(.small) }
                 Text(model.status).lineLimit(2)
+                if !setup.missing.isEmpty && model.document != nil {
+                    Button(setup.requiresCompiler ? "安装 LaTeX…" : "安装 SyncTeX…") { showSetup = true }
+                        .buttonStyle(.link)
+                }
                 Spacer()
-                Text("Control + 点击双向定位").fixedSize()
+                if setup.missing.isEmpty { Text("⌃ 点击双向定位").fixedSize() }
                 Picker("编译引擎", selection: Binding(get: { model.engine }, set: model.setEngine)) {
                     ForEach(LatexEngine.allCases) { engine in
                         Text(engine.title).tag(engine)
@@ -229,6 +293,7 @@ struct WritingWorkspaceView: View {
             .foregroundStyle(.secondary)
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
+            .background(.regularMaterial)
         }
     }
 
@@ -237,19 +302,25 @@ struct WritingWorkspaceView: View {
             paneHeader {
                 Label("项目文件", systemImage: "folder")
                 Spacer()
+                Button("显示编译辅助文件", systemImage: showBuildFiles ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill") {
+                    showBuildFiles.toggle()
+                }
+                .buttonStyle(.borderless).labelStyle(.iconOnly)
+                .help(showBuildFiles ? "隐藏编译辅助文件" : "显示编译辅助文件")
+                .accessibilityValue(showBuildFiles ? "已显示" : "已隐藏")
                 Button("刷新项目文件", systemImage: "arrow.clockwise") { model.refreshProjectTree() }
                     .buttonStyle(.borderless)
                     .labelStyle(.iconOnly)
                     .help("刷新项目文件")
                     .disabled(model.projectFolder == nil)
             }
-            Divider()
             List {
-                ForEach(model.projectTree) { item in
+                ForEach(showBuildFiles ? model.projectTree : model.projectTree.filter { !$0.isBuildFile }) { item in
                     ProjectFileRow(
                         item: item,
                         selected: model.selectedFile,
                         main: model.mainFile,
+                        showBuildFiles: showBuildFiles,
                         expandedFolders: $expandedFolders,
                         open: { file in
                             model.selectSource(file)
@@ -260,7 +331,7 @@ struct WritingWorkspaceView: View {
                 }
             }
             .listStyle(.sidebar)
-            Divider()
+            .scrollContentBackground(.hidden)
             HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("编译主文件").font(.system(size: 10)).foregroundStyle(.secondary)
@@ -278,8 +349,10 @@ struct WritingWorkspaceView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
+            .paperGlass(cornerRadius: 14)
+            .padding(8)
         }
-        .background(.windowBackground)
+        .background(.thinMaterial)
     }
 
     private var sourcePane: some View {
@@ -341,8 +414,7 @@ struct WritingWorkspaceView: View {
         HStack(spacing: 8, content: content)
             .font(.system(size: 12, weight: .medium))
             .padding(.horizontal, 12)
-            .frame(height: 33)
-            .background(.windowBackground)
+            .frame(height: 43)
     }
 
     private func saveSources() {
@@ -408,6 +480,7 @@ private struct ProjectFileRow: View {
     let item: WritingProjectItem
     let selected: URL?
     let main: URL?
+    let showBuildFiles: Bool
     @Binding var expandedFolders: Set<URL>
     let open: (URL) -> Void
     let setMain: (URL) -> Void
@@ -418,8 +491,8 @@ private struct ProjectFileRow: View {
                 get: { expandedFolders.contains(item.url) },
                 set: { if $0 { expandedFolders.insert(item.url) } else { expandedFolders.remove(item.url) } }
             )) {
-                ForEach(children) { child in
-                    ProjectFileRow(item: child, selected: selected, main: main, expandedFolders: $expandedFolders,
+                ForEach(showBuildFiles ? children : children.filter { !$0.isBuildFile }) { child in
+                    ProjectFileRow(item: child, selected: selected, main: main, showBuildFiles: showBuildFiles, expandedFolders: $expandedFolders,
                                    open: open, setMain: setMain)
                 }
             } label: {
@@ -428,7 +501,7 @@ private struct ProjectFileRow: View {
         } else if item.isEditable {
             Button { open(item.url) } label: { fileLabel(icon: "doc.text") }
                 .buttonStyle(.plain)
-                .listRowBackground(selected == item.url ? Color.accentColor.opacity(0.17) : Color.clear)
+                .listRowBackground(RoundedRectangle(cornerRadius: 9).fill(selected == item.url ? Color.accentColor.opacity(0.15) : .clear))
                 .accessibilityAddTraits(selected == item.url ? .isSelected : [])
                 .contextMenu {
                     if item.url.pathExtension.lowercased() == "tex" && item.url != main {

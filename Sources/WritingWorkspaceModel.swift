@@ -658,6 +658,13 @@ final class WritingWorkspaceModel: ObservableObject {
             return
         }
         buildQueued = false
+        let unavailable = LatexToolchain.missingTools(for: engine).filter { $0 != "synctex" }
+        if !unavailable.isEmpty {
+            errorMessage = nil
+            status = "等待安装 LaTeX"
+            buildLog = "未找到 " + unavailable.joined(separator: "、") + "。请点「一键安装 LaTeX」，或在安装后点「重新检测」。"
+            return
+        }
         isBuilding = true
         errorMessage = nil
         status = "正在编译…"

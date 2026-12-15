@@ -61,7 +61,7 @@ struct ExplanationPane: View {
         .controlSize(.small)
         .padding(.horizontal, 13)
         .padding(.vertical, 7)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .background(.thinMaterial)
     }
 
     private var setupNotice: some View {
@@ -350,7 +350,7 @@ struct ExplanationPane: View {
                     Button("停止", action: chat.cancelReply)
                 } else {
                     Button("发送", systemImage: "arrow.up.circle.fill", action: sendQuestion)
-                        .buttonStyle(.borderedProminent)
+                        .paperAction(primary: true)
                         .disabled(!canSendQuestion)
                         .help("回车发送，Shift + 回车换行")
                 }
@@ -358,7 +358,8 @@ struct ExplanationPane: View {
             .controlSize(.small)
         }
         .padding(10)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .paperGlass(cornerRadius: 18)
+        .padding(8)
     }
 
     private var canSendQuestion: Bool { model.isExplanationConfigured && chat.canSend }

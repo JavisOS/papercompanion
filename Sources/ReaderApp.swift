@@ -14,6 +14,7 @@ struct PaperCompanionApp: App {
     @NSApplicationDelegateAdaptor(PaperWorkspaceLifecycle.self) private var lifecycle
     @StateObject private var model = ReaderModel()
     @StateObject private var writing = WritingWorkspaceModel()
+    @StateObject private var latex = LatexInstaller()
     @StateObject private var updates = PaperUpdates()
 
     var body: some Scene {
@@ -77,7 +78,7 @@ struct PaperCompanionApp: App {
         }
 
         Window("写作工作区", id: "writing") {
-            WritingWorkspaceView(model: writing, translation: model.writingTranslation, book: model.vocabularyBook)
+            WritingWorkspaceView(model: writing, translation: model.writingTranslation, book: model.vocabularyBook, setup: latex)
                 .frame(minWidth: 930, minHeight: 510)
                 .onAppear { lifecycle.writing = writing }
         }
@@ -128,7 +129,7 @@ private final class PaperWorkspaceLifecycle: NSObject, NSApplicationDelegate {
     }
 }
 
-private let accent = Color(red: 0.24, green: 0.39, blue: 0.65)
+private let accent = Color.blue
 private let secondarySurface = Color(nsColor: .controlBackgroundColor)
 
 private struct ReaderRoot: View {
@@ -168,7 +169,7 @@ private struct ReaderRoot: View {
                 } label: {
                     Label(model.showPanel ? "隐藏翻译面板" : "显示翻译面板", systemImage: "sidebar.trailing")
                 }
-                .help(model.showPanel ? "隐藏右侧面板" : "显示右侧面板")
+                .help(model.showPanel ? "隐藏右侧面板（⌘\\）" : "显示右侧面板（⌘\\）")
                 Button {
                     if model.panel == .explanation { explanationSettingsVisible = true }
                     else { settingsVisible = true }
@@ -241,20 +242,38 @@ private struct LibrarySidebar: View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("论文库").font(.system(size: 16, weight: .semibold))
+                    Text("论文库").font(.title3.weight(.semibold))
+                    if !model.library.isEmpty {
+                        Text("\(model.library.count)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("共 \(model.library.count) 篇论文")
+                    }
                     Spacer()
-                    Button(action: model.pickPDF) { Image(systemName: "plus") }
+                    Button(action: model.pickPDF) {
+                        Image(systemName: "plus.circle.fill")
+                            .symbolRenderingMode(.hierarchical)
+                            .font(.system(size: 18, weight: .medium))
+                    }
                         .buttonStyle(.borderless)
                         .accessibilityLabel("导入论文")
                         .help("导入论文")
                 }
                 HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
                     TextField("查找论文或主题", text: $search)
                         .textFieldStyle(.plain)
+                    if !search.isEmpty {
+                        Button("清空搜索", systemImage: "xmark.circle.fill") { search = "" }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                            .help("清空搜索")
+                    }
                 }
-                .padding(7)
-                .background(secondarySurface, in: RoundedRectangle(cornerRadius: 6))
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(.quaternary.opacity(0.55), in: Capsule())
             }
             .padding(.horizontal, 12)
             .padding(.top, 12)
@@ -269,19 +288,22 @@ private struct LibrarySidebar: View {
                 .padding(12)
                 Spacer()
             } else {
+                let sections = model.categories.map { (name: $0, papers: entries(for: $0)) }
+                    .filter { !$0.papers.isEmpty }
                 List {
-                    ForEach(model.categories, id: \.self) { category in
-                        let entries = entries(for: category)
-                        if !entries.isEmpty {
-                            Section(category) {
-                                ForEach(entries) { entry in
-                                    libraryRow(entry)
-                                }
-                            }
+                    if sections.isEmpty {
+                        Text("没有匹配的论文或主题")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(sections, id: \.name) { section in
+                        Section(section.name) {
+                            ForEach(section.papers) { entry in libraryRow(entry) }
                         }
                     }
                 }
                 .listStyle(.sidebar)
+                .scrollContentBackground(.hidden)
             }
         }
     }
@@ -301,12 +323,12 @@ private struct LibrarySidebar: View {
             model.openEntry(entry)
         } label: {
             HStack(alignment: .top, spacing: 8) {
-                Image(systemName: exists ? "doc.text" : "doc.badge.ellipsis")
+                Image(systemName: exists ? (isCurrent ? "doc.text.fill" : "doc.text") : "doc.badge.ellipsis")
                     .foregroundStyle(exists ? (isCurrent ? accent : .secondary) : Color.orange)
                     .frame(width: 16)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(entry.title)
-                        .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
+                        .font(.system(size: 13, weight: isCurrent ? .semibold : .regular))
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                     if !exists {
@@ -321,7 +343,7 @@ private struct LibrarySidebar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .listRowBackground(isCurrent ? accent.opacity(0.13) : Color.clear)
+        .listRowBackground(RoundedRectangle(cornerRadius: 9).fill(isCurrent ? accent.opacity(0.14) : .clear))
         .help(entry.path)
         .contextMenu {
             Button("自动分类…") { model.classify(entry) }
@@ -351,7 +373,6 @@ private struct ReaderWorkspace: View {
         VStack(spacing: 0) {
             if let paper = model.current {
                 paperHeader(paper)
-                Divider()
                 if let notice = model.fileRefreshNotice {
                     HStack(spacing: 8) {
                         Label(notice, systemImage: "exclamationmark.circle")
@@ -360,10 +381,8 @@ private struct ReaderWorkspace: View {
                         Button("重新载入", action: model.reload).controlSize(.small)
                     }
                     .padding(.horizontal, 15).padding(.vertical, 6)
-                    Divider()
                 }
                 ReaderControls(addNote: { noteDraft = NoteDraft() })
-                Divider()
                 ReaderSplit(visible: model.showPanel, panelFraction: $panelFraction) {
                     PDFCanvas()
                 } side: {
@@ -371,34 +390,37 @@ private struct ReaderWorkspace: View {
                 }
             } else {
                 ReaderSplit(visible: model.showPanel, panelFraction: $panelFraction) {
-                    VStack(spacing: 14) {
-                        Image(systemName: "book.pages")
-                            .font(.system(size: 54, weight: .light))
-                            .foregroundStyle(accent)
-                            .padding(.bottom, 5)
+                    VStack(spacing: 12) {
+                        Image(systemName: target ? "square.and.arrow.down" : "book.pages")
+                            .font(.system(size: 43, weight: .medium))
+                            .foregroundStyle(accent.gradient)
+                            .frame(width: 90, height: 90)
+                            .paperGlass(cornerRadius: 28)
+                            .padding(.bottom, 9)
                             .accessibilityHidden(true)
-                        Text("打开一篇论文").font(.system(size: 29, weight: .semibold))
-                        Text("把本机 PDF 拖到这里，或从文件夹中选择。")
+                        Text(target ? "松开以导入 PDF" : "打开一篇论文")
+                            .font(.system(size: 26, weight: .semibold))
+                        Text("把 PDF 拖到这里，或从本机选择文件。")
                             .font(.system(size: 14))
                             .foregroundStyle(.secondary)
-                        HStack(spacing: 10) {
-                            Button(action: model.pickPDF) { Label("打开 PDF…", systemImage: "folder") }
-                                .buttonStyle(.borderedProminent)
-                            Button { openWriting(nil) } label: {
-                                Label("写作工作区", systemImage: "curlybraces.square")
-                            }
-                            .buttonStyle(.bordered)
+                            .multilineTextAlignment(.center)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 10) { welcomeActions }
+                            VStack(spacing: 10) { welcomeActions }
                         }
                         .controlSize(.large)
-                        .padding(.top, 7)
+                        .padding(.top, 10)
                     }
+                    .padding(16)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(target ? accent.opacity(0.09) : Color(nsColor: .underPageBackgroundColor))
+                    .contentShape(Rectangle())
+                    .background(target ? accent.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 18))
                 } side: {
                     sidePanel
                 }
             }
         }
+        .paperCanvas()
         .onDrop(of: [UTType.fileURL], isTargeted: $target) { providers in
             guard let provider = providers.first else { return false }
             _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
@@ -419,6 +441,19 @@ private struct ReaderWorkspace: View {
         .onChange(of: noteDraft != nil) { _, editing in model.setEditingAnnotation(editing) }
     }
 
+    @ViewBuilder private var welcomeActions: some View {
+        Button(action: model.pickPDF) {
+            Label("打开 PDF…", systemImage: "folder")
+        }
+        .paperAction(primary: true)
+        .help("打开本机 PDF（⌘O）")
+        Button { openWriting(nil) } label: {
+            Label("写作工作区", systemImage: "curlybraces.square")
+        }
+        .paperAction()
+        .help("打开 LaTeX 项目文件夹或主文件")
+    }
+
     private var sidePanel: some View {
         SidePanel(openSettings: openSettings, openExplanationSettings: openExplanationSettings,
                   editNote: { mark in noteDraft = NoteDraft(markID: mark.id, text: mark.note) },
@@ -433,12 +468,11 @@ private struct ReaderWorkspace: View {
                 .lineLimit(1)
                 .help(paper.title)
             Spacer()
-            Text(paper.entryID == nil ? "仅本次阅读" : "已保存到论文库")
-                .font(.system(size: 11, weight: .medium))
+            Label(paper.entryID == nil ? "仅本次阅读" : "已保存到论文库",
+                  systemImage: paper.entryID == nil ? "clock" : "checkmark.circle")
+                .font(.caption)
                 .foregroundStyle(.secondary)
-                .padding(.vertical, 4)
-                .padding(.horizontal, 8)
-                .background(secondarySurface, in: Capsule())
+                .fixedSize()
             Menu {
                 Button("重新载入 PDF") { model.reload() }
                 Toggle("跟随此路径（适合草稿）", isOn: Binding(
@@ -454,10 +488,10 @@ private struct ReaderWorkspace: View {
             .menuStyle(.borderlessButton)
             .fixedSize()
             .accessibilityLabel("PDF 文件操作")
+            .help("重新载入、打开对应的 LaTeX 项目或导出带批注的 PDF")
         }
         .padding(.horizontal, 15)
         .padding(.vertical, 8)
-        .background(.windowBackground)
     }
 }
 
@@ -481,7 +515,7 @@ private struct ReaderSplit<Reading: View, Side: View>: View {
                 reading().frame(maxWidth: .infinity, maxHeight: .infinity)
                 if visible {
                     Rectangle()
-                        .fill(Color(nsColor: .separatorColor))
+                        .fill(.quaternary)
                         .frame(width: 1)
                         .overlay {
                             Capsule()
@@ -490,8 +524,13 @@ private struct ReaderSplit<Reading: View, Side: View>: View {
                         }
                         .frame(width: gripWidth)
                         .frame(maxHeight: .infinity)
-                        .background(secondarySurface)
                         .contentShape(Rectangle())
+                        .onContinuousHover { phase in
+                            switch phase {
+                            case .active: NSCursor.columnResize.set()
+                            case .ended: NSCursor.arrow.set()
+                            }
+                        }
                         .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
                             .updating($dragWidth) { value, offset, _ in offset = value.translation.width }
                             .onEnded { value in
@@ -506,7 +545,7 @@ private struct ReaderSplit<Reading: View, Side: View>: View {
                         }
                     side()
                         .frame(width: active)
-                        .frame(maxHeight: .infinity)
+                        .frame(maxHeight: .infinity, alignment: .top)
                 }
             }
         }
@@ -582,7 +621,7 @@ private struct ReaderControls: View {
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 13) {
+            HStack(spacing: 10) {
                 pageControls
                 Divider().frame(height: 19)
                 zoomControls
@@ -591,36 +630,44 @@ private struct ReaderControls: View {
                 Spacer(minLength: 8)
                 searchControls
             }
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 11) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
                     pageControls
-                    zoomControls
                     Spacer()
-                    annotationControls
+                    zoomControls
                 }
-                searchControls
+                HStack(spacing: 8) {
+                    annotationControls
+                    Spacer(minLength: 0)
+                    searchControls
+                }
             }
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 7)
         .controlSize(.small)
-        .background(secondarySurface)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .paperGlass(cornerRadius: 20)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 9)
         .onChange(of: model.pageNumber, initial: true) { _, value in page = String(max(1, value)) }
         .onChange(of: model.current?.id) { _, _ in query = "" }
     }
 
     private var pageControls: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 3) {
             control("上一页", symbol: "chevron.left", action: model.previousPage).disabled(model.pageNumber <= 1)
             TextField("页码", text: $page)
-                .font(.system(.caption, design: .monospaced))
+                .textFieldStyle(.plain)
+                .font(.callout.monospacedDigit())
                 .multilineTextAlignment(.center)
-                .frame(width: 41)
+                .frame(width: 40, height: 23)
+                .background(.quaternary.opacity(0.6), in: Capsule())
+                .help("输入页码，按回车跳转")
                 .onSubmit {
                     if let value = Int(page), (1...max(1, model.pageCount)).contains(value) { model.goToPage(value) }
                     else { page = String(model.pageNumber) }
                 }
-            Text("/ \(model.pageCount)").font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+            Text("/ \(model.pageCount)").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                 .fixedSize()
             control("下一页", symbol: "chevron.right", action: model.nextPage).disabled(model.pageNumber >= model.pageCount)
         }
@@ -628,11 +675,12 @@ private struct ReaderControls: View {
     }
 
     private var zoomControls: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 3) {
             control("缩小", symbol: "minus.magnifyingglass", action: model.zoomOut)
-            Text("\(model.zoomPercent)%").font(.system(.caption, design: .monospaced))
+            Text("\(model.zoomPercent)%").font(.callout.monospacedDigit())
                 .foregroundStyle(.secondary)
-                .frame(minWidth: 35)
+                .frame(minWidth: 39)
+                .help("按住 Option 滚动鼠标滚轮可缩放 PDF")
             control("放大", symbol: "plus.magnifyingglass", action: model.zoomIn)
             control("适合窗口", symbol: "arrow.up.left.and.arrow.down.right", action: model.fitPage)
         }
@@ -640,7 +688,7 @@ private struct ReaderControls: View {
     }
 
     private var annotationControls: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 3) {
             Menu {
                 ForEach(MarkColor.allCases) { color in
                     Button { model.markSelection(as: .highlight, color: color) } label: {
@@ -649,8 +697,9 @@ private struct ReaderControls: View {
                     }
                 }
             } label: {
-                Image(systemName: "highlighter")
+                Image(systemName: "highlighter").font(.system(size: 13, weight: .medium))
             }
+            .menuStyle(.borderlessButton)
             .fixedSize()
             .disabled(!model.hasPDFSelection)
             .help("高亮选区，选择颜色")
@@ -666,11 +715,26 @@ private struct ReaderControls: View {
 
     private var searchControls: some View {
         HStack(spacing: 5) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-            TextField("在 PDF 中查找", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .frame(minWidth: 115, idealWidth: 155, maxWidth: 200)
-                .onSubmit { model.find(query) }
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                TextField("在 PDF 中查找", text: $query)
+                    .textFieldStyle(.plain)
+                    .onSubmit { model.find(query) }
+                    .help("输入文字，按回车查找")
+                if !query.isEmpty || !model.searchStatus.isEmpty {
+                    Button("清除查找", systemImage: "xmark.circle.fill") {
+                        query = ""
+                        model.find("")
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("清除查找和匹配高亮")
+                }
+            }
+            .padding(.horizontal, 9)
+            .frame(minWidth: 122, idealWidth: 168, maxWidth: 215, minHeight: 25)
+            .background(.quaternary.opacity(0.6), in: Capsule())
             if !model.searchStatus.isEmpty {
                 Text(model.searchStatus).font(.caption2).foregroundStyle(.secondary).fixedSize()
                 control("下一处匹配", symbol: "chevron.down", action: model.nextMatch)
@@ -681,8 +745,13 @@ private struct ReaderControls: View {
 
     private func control(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol).frame(minWidth: 17, minHeight: 16)
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: 26, height: 26)
+                .contentShape(Circle())
         }
+        .buttonStyle(.borderless)
+        .tint(.primary)
         .help(title)
         .accessibilityLabel(title)
     }
@@ -690,6 +759,7 @@ private struct ReaderControls: View {
 
 private struct SidePanel: View {
     @EnvironmentObject private var model: ReaderModel
+    @Environment(\.accessibilityReduceTransparency) private var opaque
     let openSettings: () -> Void
     let openExplanationSettings: () -> Void
     let editNote: (PaperMark) -> Void
@@ -697,19 +767,16 @@ private struct SidePanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Picker("右侧面板", selection: $model.panel) {
-                    ForEach(ReaderPanel.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
+            Picker("右侧面板", selection: $model.panel) {
+                ForEach(ReaderPanel.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(maxWidth: 330)
-                Spacer(minLength: 0)
             }
-            .padding(12)
-            Divider()
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 370)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
             Group {
                 switch model.panel {
                 case .translation:
@@ -726,8 +793,8 @@ private struct SidePanel: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(Color(nsColor: .textBackgroundColor).opacity(opaque ? 1 : 0.7))
         }
-        .background(.windowBackground)
     }
 }
 
@@ -740,7 +807,9 @@ struct TranslationPane: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text("英译中").font(.system(size: 13, weight: .semibold))
+                Label("英译中", systemImage: "translate")
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
                 Spacer(minLength: 3)
                 Picker("翻译引擎", selection: Binding(get: { model.preferences.mode }, set: model.setMode)) {
                     ForEach(TranslationMode.allCases) { mode in
@@ -750,7 +819,12 @@ struct TranslationPane: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .frame(width: 111)
-                Button(action: model.retranslate) { Image(systemName: "arrow.clockwise") }
+                Button(action: model.retranslate) {
+                    Image(systemName: "arrow.clockwise")
+                        .frame(width: 22, height: 22)
+                        .contentShape(Circle())
+                }
+                    .buttonStyle(.borderless)
                     .disabled(model.sourceBlocks.isEmpty)
                     .accessibilityLabel("重新翻译")
                     .help("重新翻译选区")
@@ -758,20 +832,20 @@ struct TranslationPane: View {
             .controlSize(.small)
             .padding(.horizontal, 13)
             .padding(.vertical, 9)
-            .background(secondarySurface)
             Divider()
 
             if model.sourceBlocks.isEmpty {
-                VStack(alignment: .leading, spacing: 11) {
+                VStack(alignment: .leading, spacing: 10) {
                     Image(systemName: "character.cursor.ibeam")
-                        .font(.system(size: 29, weight: .light))
+                        .font(.system(size: 26, weight: .regular))
                         .foregroundStyle(accent)
                         .accessibilityHidden(true)
-                    Text("选择一段英文").font(.system(size: 19, weight: .semibold))
+                    Text("选择一段英文").font(.title3.weight(.semibold))
                     Text(selectionHint)
+                        .lineSpacing(3)
                         .foregroundStyle(.secondary)
                     if model.preferences.mode == .api && !model.isAPIConfigured {
-                        Button("配置 API…", action: openSettings).padding(.top, 3)
+                        Button("配置 API…", action: openSettings).paperAction().padding(.top, 3)
                     }
                 }
                 .padding(20)
@@ -799,7 +873,7 @@ struct TranslationPane: View {
                             }
                             .padding(12)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(secondarySurface, in: RoundedRectangle(cornerRadius: 8))
+                            .background(.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
                         } else if !model.translationBlocks.isEmpty {
                             HStack {
                                 Text("中文译文").font(.system(size: 12, weight: .semibold)).foregroundStyle(accent)
@@ -817,13 +891,13 @@ struct TranslationPane: View {
                             }
                             SelectionBlocksView(blocks: model.translationBlocks, fontSize: 16, lineSpacing: 5)
                         }
-                        GroupBox {
-                            DisclosureGroup("查看英文原文", isExpanded: $originalOpen) {
-                                SelectionBlocksView(blocks: model.sourceBlocks, fontSize: 13, lineSpacing: 3)
-                                    .foregroundStyle(.secondary)
-                                    .padding(.top, 7)
-                            }
+                        DisclosureGroup("查看英文原文", isExpanded: $originalOpen) {
+                            SelectionBlocksView(blocks: model.sourceBlocks, fontSize: 13, lineSpacing: 3)
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 7)
                         }
+                        .padding(11)
+                        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(15)
@@ -1063,10 +1137,15 @@ private struct NotesPane: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
+                Text("\(model.marks.count) 条批注")
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Spacer()
                 Button("撤销上次批注操作", systemImage: "arrow.uturn.backward", action: model.undoAnnotation)
                     .disabled(!model.canUndoAnnotation)
                     .controlSize(.small)
+                    .buttonStyle(.borderless)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -1098,9 +1177,13 @@ private struct NotesPane: View {
     private func markRow(_ mark: PaperMark) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack {
-                Label(mark.kind.title, systemImage: mark.kind.icon)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: mark.resolvedColor.nsColor))
+                Label {
+                    Text(mark.kind.title)
+                } icon: {
+                    Image(systemName: mark.kind.icon)
+                        .foregroundStyle(Color(nsColor: mark.resolvedColor.nsColor))
+                }
+                .font(.system(size: 13, weight: .semibold))
                 Spacer()
                 if let page = mark.placements.first?.page {
                     Button("第 \(page + 1) 页") { model.goToMark(mark) }
@@ -1129,8 +1212,8 @@ private struct NotesPane: View {
                     .textSelection(.enabled)
             }
         }
-        .padding(10)
-        .background(secondarySurface, in: RoundedRectangle(cornerRadius: 8))
+        .padding(12)
+        .background(Color(nsColor: mark.resolvedColor.nsColor).opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
         .contextMenu {
             Button("跳到位置") { model.goToMark(mark) }
             if mark.kind == .note || !mark.note.isEmpty { Button("编辑笔记…") { editNote(mark) } }

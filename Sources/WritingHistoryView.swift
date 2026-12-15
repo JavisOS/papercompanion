@@ -24,7 +24,7 @@ struct WritingHistoryView: View {
                 Label("版本历史", systemImage: "clock.arrow.circlepath")
                     .font(.system(size: 17, weight: .semibold))
                 Spacer()
-                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("完成") { dismiss() }.paperAction().keyboardShortcut(.cancelAction)
             }
             .padding(14)
             Divider()
@@ -50,7 +50,7 @@ struct WritingHistoryView: View {
                     .textFieldStyle(.roundedBorder)
                     .frame(maxWidth: 240)
                 Button("保存版本", action: saveVersion)
-                    .buttonStyle(.borderedProminent)
+                    .paperAction(primary: true)
                 Spacer()
                 Button("恢复所选版本…") { confirmRestore = true }
                     .disabled(selectedVersion == nil)
@@ -58,6 +58,7 @@ struct WritingHistoryView: View {
             .padding(14)
         }
         .frame(width: 960, height: 595)
+        .paperCanvas()
         .onAppear {
             model.refreshHistory()
             pickAvailableVersion()

@@ -8,6 +8,10 @@ struct WritingProjectItem: Identifiable {
     var id: URL { url }
     var name: String { url.lastPathComponent }
     var isDirectory: Bool { children != nil }
+    var isBuildFile: Bool {
+        !isDirectory && (["aux", "blg", "fls", "log", "out", "toc", "lof", "lot", "fdb_latexmk", "synctex", "bcf"]
+            .contains(url.pathExtension.lowercased()) || name.hasSuffix(".synctex.gz") || name.hasSuffix(".run.xml"))
+    }
 
     var editableFiles: [URL] {
         if let children { return children.flatMap(\.editableFiles) }
