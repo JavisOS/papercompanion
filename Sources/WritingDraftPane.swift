@@ -145,10 +145,9 @@ struct WritingDraftPane: View {
                 Text("中文原意").fontWeight(.semibold)
                 markerMenu(english: false)
                 Spacer()
-                Picker("中译英方式", selection: $mode) {
-                    ForEach(TranslationMode.allCases) { Text($0.title).tag($0) }
-                }
-                .labelsHidden().pickerStyle(.segmented).frame(width: 103)
+                PaperGlassPicker(label: "中译英方式", choices: TranslationMode.allCases,
+                                 selection: $mode, title: \.title, compact: true)
+                    .frame(width: 103)
                 if draft.request != nil {
                     ProgressView().controlSize(.small)
                     Button("取消", action: draft.cancel)

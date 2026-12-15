@@ -32,15 +32,21 @@ source "$project/sparkle-build.sh"
 sparkle="$stage/sparkle"
 prepare_sparkle "$sparkle"
 
+# Swift Build can record the deployment target as the SDK, which opts the
+# entire app into legacy AppKit controls even when compiled with a new SDK.
+macos_sdk="$(xcrun --sdk macosx --show-sdk-version)"
+macos_min=15.0
+
 build_architecture() (
     local architecture="$1"
     local options=(
         --package-path "$project" --scratch-path "$stage/swiftpm-$architecture"
         --cache-path "$stage/swiftpm-cache" --config-path "$stage/swiftpm-config"
         --security-path "$stage/swiftpm-security" --manifest-cache local
-        --triple "$architecture-apple-macos15.0" --configuration release --product PaperCompanion
+        --triple "$architecture-apple-macos$macos_min" --configuration release --product PaperCompanion
         -debug-info-format none --jobs 4
         -Xswiftc -F -Xswiftc "$sparkle"
+        -Xlinker -platform_version -Xlinker macos -Xlinker "$macos_min" -Xlinker "$macos_sdk"
         -Xlinker -F -Xlinker "$sparkle"
         -Xlinker -rpath -Xlinker '@executable_path/../Frameworks'
     )

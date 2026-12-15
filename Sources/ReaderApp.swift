@@ -164,12 +164,16 @@ private struct ReaderRoot: View {
                     Label("写作工作区", systemImage: "curlybraces.square")
                 }
                 .help("打开 LaTeX 写作工作区")
+            }
+            PaperToolbarCircle {
                 Button {
                     model.showPanel.toggle()
                 } label: {
                     Label(model.showPanel ? "隐藏翻译面板" : "显示翻译面板", systemImage: "sidebar.trailing")
                 }
                 .help(model.showPanel ? "隐藏右侧面板（⌘\\）" : "显示右侧面板（⌘\\）")
+            }
+            PaperToolbarCircle {
                 Button {
                     if model.panel == .explanation { explanationSettingsVisible = true }
                     else { settingsVisible = true }
@@ -767,16 +771,10 @@ private struct SidePanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("右侧面板", selection: $model.panel) {
-                ForEach(ReaderPanel.allCases) { mode in
-                    Text(mode.rawValue).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: 370)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            PaperGlassPicker(label: "右侧面板", choices: ReaderPanel.allCases, selection: $model.panel, title: \.rawValue)
+                .frame(maxWidth: 370)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
             Group {
                 switch model.panel {
                 case .translation:
@@ -806,32 +804,25 @@ struct TranslationPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Label("英译中", systemImage: "translate")
-                    .font(.system(size: 13, weight: .semibold))
-                    .lineLimit(1)
-                Spacer(minLength: 3)
-                Picker("翻译引擎", selection: Binding(get: { model.preferences.mode }, set: model.setMode)) {
-                    ForEach(TranslationMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
-                    }
+            HStack(spacing: 6) {
+                ViewThatFits(in: .horizontal) {
+                    Label("英译中", systemImage: "translate").fixedSize()
+                    Text("英译中").fixedSize()
+                    Image(systemName: "translate").accessibilityLabel("英译中")
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 111)
-                Button(action: model.retranslate) {
-                    Image(systemName: "arrow.clockwise")
-                        .frame(width: 22, height: 22)
-                        .contentShape(Circle())
-                }
-                    .buttonStyle(.borderless)
+                .font(.system(size: 13, weight: .semibold))
+                Spacer(minLength: 0)
+                PaperGlassPicker(label: "翻译引擎", choices: TranslationMode.allCases,
+                                 selection: Binding(get: { model.preferences.mode }, set: model.setMode),
+                                 title: \.title, compact: true)
+                    .frame(width: 108)
+                Button("重新翻译", systemImage: "arrow.clockwise", action: model.retranslate)
+                    .paperRoundAction()
                     .disabled(model.sourceBlocks.isEmpty)
-                    .accessibilityLabel("重新翻译")
                     .help("重新翻译选区")
             }
-            .controlSize(.small)
-            .padding(.horizontal, 13)
-            .padding(.vertical, 9)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
             Divider()
 
             if model.sourceBlocks.isEmpty {

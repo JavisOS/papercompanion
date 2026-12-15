@@ -5,8 +5,8 @@ import Translation
 import UniformTypeIdentifiers
 
 struct WritingWorkspaceView: View {
-    private enum Pane: Hashable {
-        case source, writing, translation, vocabulary
+    private enum Pane: String, CaseIterable {
+        case source = "LaTeX", writing = "中译英", translation = "翻译", vocabulary = "词汇"
 
         var showsSource: Bool { self == .source || self == .writing }
     }
@@ -69,8 +69,10 @@ struct WritingWorkspaceView: View {
                     LatexSetupView(setup: setup, recheck: checkInstallation).frame(width: 338)
                 }
             }
-            ToolbarItemGroup(placement: .primaryAction) {
+            PaperToolbarCircle {
                 VocabularyBookButton()
+            }
+            ToolbarItemGroup(placement: .primaryAction) {
                 Button("打开 LaTeX 项目…", systemImage: "folder") { model.pickProject() }
                     .help("打开项目文件夹或主 .tex 文件")
                 Button("保存源码", systemImage: "externaldrive.badge.checkmark", action: saveSources)
@@ -83,6 +85,8 @@ struct WritingWorkspaceView: View {
                 Button("版本历史", systemImage: "clock.arrow.circlepath") { historyVisible = true }
                     .help("查看版本与变更")
                     .disabled(model.projectFolder == nil)
+            }
+            PaperToolbarCircle {
                 Button("导出 PDF…", systemImage: "square.and.arrow.up", action: exportPDF)
                     .help("将当前预览导出为 PDF")
                     .disabled(model.document == nil)
@@ -198,22 +202,12 @@ struct WritingWorkspaceView: View {
 
                 VStack(spacing: 0) {
                     paneHeader {
-                        Picker("右侧面板", selection: $pane) {
-                            Text("LaTeX").tag(Pane.source)
-                            Text("中译英").tag(Pane.writing)
-                            Text("翻译").tag(Pane.translation)
-                            Text("词汇").tag(Pane.vocabulary)
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(maxWidth: 276)
-                        .padding(3)
-                        .paperGlass(cornerRadius: 13)
-                        Spacer()
+                        PaperGlassPicker(label: "右侧面板", choices: Pane.allCases, selection: $pane, title: \.rawValue)
+                            .frame(maxWidth: 276)
+                        Spacer(minLength: 0)
                         if pane != .source {
                             Button("API 设置", systemImage: "gearshape") { settingsVisible = true }
-                                .labelStyle(.iconOnly)
-                                .buttonStyle(.borderless)
+                                .paperRoundAction()
                                 .help("API 设置")
                         }
                     }
