@@ -1,6 +1,5 @@
 import AppKit
 import PDFKit
-import NaturalLanguage
 
 /// Only follow PDF selections when the source editor is visible. A plain click
 /// expands to a sentence exclusively in 中译英; other tabs keep PDFKit's gestures.
@@ -38,6 +37,9 @@ final class WritingPDFLink {
             self.model?.cancelWritingLocation("请点击正文或拖选要修改的文字。")
             if self.sentences, event.clickCount == 1 {
                 let coordinate = view.convert(point, to: page)
+                // A native selection left by the previous drag must never win
+                // over this click. PDFKit can still start a fresh drag below.
+                view.clearSelection()
                 self.pending = Task { [weak self, weak view] in
                     guard await Self.finishedGesture(), let self, let view, self.sentences,
                           view.document === page.document else { return }
@@ -82,31 +84,13 @@ final class WritingPDFLink {
     }
 
     private func selectSentence(in view: PDFView, page: PDFPage, point: CGPoint) {
-        let index = page.characterIndex(at: point)
-        guard index >= 0, index < page.numberOfCharacters, let raw = page.string,
-              page.characterBounds(at: index).insetBy(dx: -3, dy: -3).contains(point),
-              let range = Self.sentence(in: raw, at: index), NSMaxRange(range) <= page.numberOfCharacters,
-              let selection = page.selection(for: range) else {
+        guard let selection = WritingSentence.selection(on: page, at: point) else {
             model?.cancelWritingLocation("请点击正文或拖选要修改的文字。")
             return
         }
         selection.color = NSColor.systemBlue.withAlphaComponent(0.25)
         view.highlightedSelections = [selection]
         locate(selection, in: view)
-    }
-
-    static func sentence(in text: String, at index: Int) -> NSRange? {
-        // PDFKit emits a newline at every physical line. Keep the UTF-16 offsets
-        // intact while asking the tokenizer to find a linguistic sentence.
-        let joined = text.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
-        guard index >= 0, index < joined.utf16.count else { return nil }
-        let tokenizer = NLTokenizer(unit: .sentence)
-        tokenizer.setLanguage(.english)
-        tokenizer.string = joined
-        let span = tokenizer.tokenRange(at: String.Index(utf16Offset: index, in: joined))
-        let range = NSRange(span, in: joined)
-        guard range.length > 0, NSLocationInRange(index, range) else { return nil }
-        return range
     }
 
     private func locate(_ selection: PDFSelection, in view: PDFView) {

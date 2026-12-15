@@ -39,13 +39,15 @@ struct LatexPDFLocation: Sendable {
 }
 
 struct LatexBuild: Sendable {
+    let startedAt: Date
     let pdfData: Data
     let pdfURL: URL
     let log: String
     fileprivate let sourcePaths: [String: [String]]
     private let snapshot: LatexSnapshot
 
-    fileprivate init(pdfData: Data, pdfURL: URL, log: String, sourcePaths: [String: [String]], snapshot: LatexSnapshot) {
+    fileprivate init(startedAt: Date, pdfData: Data, pdfURL: URL, log: String, sourcePaths: [String: [String]], snapshot: LatexSnapshot) {
+        self.startedAt = startedAt
         self.pdfData = pdfData
         self.pdfURL = pdfURL
         self.log = log
@@ -99,6 +101,7 @@ actor LatexToolchain {
     deinit { try? FileManager.default.removeItem(at: scratch) }
 
     func compile(engine: LatexEngine) async throws -> LatexBuild {
+        let startedAt = Date()
         guard !compiling else { throw LatexToolError.message("上一轮 LaTeX 编译仍在运行。") }
         compiling = true
         defer { compiling = false }
@@ -152,7 +155,7 @@ actor LatexToolchain {
             throw LatexToolError.message("LaTeX 生成了不可读的 PDF。\n\n" + result.output)
         }
         let sources = recordedSourcePaths(from: work.appendingPathComponent(basename + ".fls"))
-        return LatexBuild(pdfData: data, pdfURL: pdfURL, log: result.output, sourcePaths: sources, snapshot: snapshot)
+        return LatexBuild(startedAt: startedAt, pdfData: data, pdfURL: pdfURL, log: result.output, sourcePaths: sources, snapshot: snapshot)
     }
 
     func forward(_ source: LatexSourceLocation, in build: LatexBuild, sourceText: String? = nil) async throws -> LatexPDFLocation? {

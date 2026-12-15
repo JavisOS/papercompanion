@@ -10,6 +10,7 @@ final class WritingDraft: ObservableObject {
     @Published var english = ""
     @Published var error: String?
     @Published var destination: WritingTarget?
+    @Published private(set) var markerOrigin: [String]?
     @Published private(set) var request: UUID?
     @Published private(set) var local: UUID?
     @Published private(set) var translatedInput: String?
@@ -22,6 +23,16 @@ final class WritingDraft: ObservableObject {
     var hasEnglish: Bool { !english.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var inputChanged: Bool { translatedInput != nil && translatedInput != input }
     var hasManualEdits: Bool { hasEnglish && english != generatedEnglish }
+
+    // Marker numbers belong to one set of TeX fragments, even before the
+    // first translation. A different selection cannot redefine a live draft.
+    func trackMarkers(at location: WritingTarget?) {
+        if !chinese.contains("[[") && !english.contains("[[") {
+            markerOrigin = nil
+        } else if markerOrigin == nil {
+            markerOrigin = location?.fragments
+        }
+    }
 
     func translate(using mode: TranslationMode, translator: PDFSelectionTranslator, to location: WritingTarget?) {
         guard !input.isEmpty, request == nil else { return }
@@ -39,7 +50,7 @@ final class WritingDraft: ObservableObject {
                           await LanguageAvailability().status(from: source, to: target) == .installed {
                     guard request == id else { return }
                     let session = TranslationSession(installedSource: source, target: target)
-                    await runLocal(session, id: id, location: location)
+                    await runLocal(session, id: id, location: location, retryInstalled: true)
                 } else if request == id {
                     pendingLocation = location
                     local = id
@@ -52,12 +63,18 @@ final class WritingDraft: ObservableObject {
 
     private var pendingLocation: WritingTarget?
 
-    func runLocal(_ session: TranslationSession, id: UUID, location: WritingTarget? = nil) async {
+    func runLocal(_ session: TranslationSession, id: UUID, location: WritingTarget? = nil, retryInstalled: Bool = false) async {
         guard request == id else { return }
         do {
             let result = try await session.translate(input).targetText
             finish(id, result: result, to: location ?? pendingLocation)
         } catch {
+            // The installed translator can fail on its first request after
+            // launch. Retry once locally, never resend a paid API request.
+            if #available(macOS 26, *), retryInstalled, request == id, !Task.isCancelled {
+                await runLocal(TranslationSession(installedSource: source, target: target), id: id, location: location)
+                return
+            }
             fail(id, message: "本机中译英未完成。请检查简体中文和英语语言包，或切换到 API。")
         }
     }
@@ -94,6 +111,7 @@ final class WritingDraft: ObservableObject {
         english = ""
         generatedEnglish = ""
         destination = nil
+        markerOrigin = nil
         translatedInput = nil
         error = nil
     }
@@ -108,9 +126,16 @@ struct WritingDraftPane: View {
     @AppStorage("writingTranslationMode") private var mode: TranslationMode = .local
     @ViewState private var showPreview = false
     @ViewState private var confirmRetranslation = false
+    @ViewState private var chineseField = DraftEditor.Field()
+    @ViewState private var englishField = DraftEditor.Field()
 
     private var retarget: Bool {
         draft.hasEnglish && draft.destination != nil && draft.destination != model.writingTarget
+    }
+
+    private var changedMarkers: Bool {
+        guard let origin = draft.markerOrigin else { return false }
+        return origin != model.writingTarget?.fragments
     }
 
     var body: some View {
@@ -118,6 +143,7 @@ struct WritingDraftPane: View {
             location
             HStack(spacing: 8) {
                 Text("中文原意").fontWeight(.semibold)
+                markerMenu(english: false)
                 Spacer()
                 Picker("中译英方式", selection: $mode) {
                     ForEach(TranslationMode.allCases) { Text($0.title).tag($0) }
@@ -131,16 +157,30 @@ struct WritingDraftPane: View {
                         if draft.hasManualEdits { confirmRetranslation = true }
                         else { translate() }
                     }
-                    .disabled(draft.input.isEmpty)
+                    .disabled(draft.input.isEmpty || changedMarkers)
                     .keyboardShortcut(.return, modifiers: .command)
                     .help("翻译中文，不改动源码（⌘↩）")
                 }
             }
             .controlSize(.small)
-            textBox($draft.chinese, label: "中文原意")
+            textBox($draft.chinese, label: "中文原意", english: false)
             HStack(spacing: 8) {
                 Text("英文译文").fontWeight(.semibold)
-                Text("可编辑").foregroundStyle(.secondary)
+                if let target = model.writingTarget, !target.fragments.isEmpty {
+                    markerMenu(english: true)
+                    if !draft.hasEnglish {
+                        Button("沿用原句") {
+                            draft.destination = target
+                            draft.english = target.template
+                            englishField.focus()
+                        }
+                        .controlSize(.small)
+                        .disabled(draft.request != nil || draft.inputChanged || changedMarkers)
+                        .help("把原句放进英文框，保留公式与引用标记，方便直接修改")
+                    }
+                } else {
+                    Text("可编辑").foregroundStyle(.secondary)
+                }
                 Spacer()
                 if !draft.chinese.isEmpty || !draft.english.isEmpty {
                     Button("清空草稿", systemImage: "xmark.circle", action: draft.clear)
@@ -154,7 +194,7 @@ struct WritingDraftPane: View {
                     .labelStyle(.iconOnly).buttonStyle(.borderless).help("复制英文")
                 }
             }
-            textBox($draft.english, label: "英文译文").disabled(draft.request != nil)
+            textBox($draft.english, label: "英文译文", english: true).disabled(draft.request != nil)
             if let error = draft.error {
                 Text(error).foregroundStyle(.red).font(.caption).lineLimit(3).help(error).textSelection(.enabled)
             }
@@ -176,6 +216,11 @@ struct WritingDraftPane: View {
             if mode == .api { draft.cancel(); draft.error = nil }
         }
         .onChange(of: model.writingTarget) { _, _ in showPreview = false }
+        .onChange(of: draft.chinese) { _, _ in draft.trackMarkers(at: model.writingTarget) }
+        .onChange(of: draft.english) { _, value in
+            if draft.destination == nil, !value.isEmpty { draft.destination = model.writingTarget }
+            draft.trackMarkers(at: draft.destination ?? model.writingTarget)
+        }
         .onDisappear { draft.cancel() }
         .confirmationDialog("用新的翻译覆盖英文草稿？", isPresented: $confirmRetranslation) {
             Button("重新翻译", action: translate)
@@ -212,10 +257,11 @@ struct WritingDraftPane: View {
                         Text("\(model.sourceDisplayName(for: target.file)) · 第 \(target.line) 行 · 第 \(target.column) 列").bold()
                         Text(target.replacesText ? "将替换的源码" : "光标位置").foregroundStyle(.secondary)
                         Text(verbatim: target.context).font(.body.monospaced())
-                        if draft.hasEnglish {
+                        if draft.hasEnglish && !changedMarkers {
                             Divider()
                             Text("将写入的 LaTeX").foregroundStyle(.secondary)
-                            Text(verbatim: target.replacement(for: draft.english, in: model.sourceText)).font(.body.monospaced())
+                            Text(verbatim: target.markerProblem(in: draft.english)
+                                 ?? target.replacement(for: draft.english, in: model.sourceText)).font(.body.monospaced())
                         }
                     }
                     .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding()
@@ -229,13 +275,29 @@ struct WritingDraftPane: View {
         }
     }
 
-    private func textBox(_ value: Binding<String>, label: String) -> some View {
-        TextEditor(text: value)
-            .accessibilityLabel(label)
-            .font(.system(size: 14))
-            .scrollContentBackground(.hidden)
-            .autocorrectionDisabled()
-            .padding(.vertical, 6).padding(.horizontal, 3)
+    @ViewBuilder private func markerMenu(english: Bool) -> some View {
+        if let target = model.writingTarget, !target.fragments.isEmpty {
+            let value = english ? $draft.english : $draft.chinese
+            let field = english ? englishField : chineseField
+            Menu("公式与引用") {
+                ForEach(target.fragments.indices, id: \.self) { index in
+                    let marker = WritingTarget.marker(index)
+                    Button {
+                        field.insert(marker)
+                    } label: {
+                        Text(verbatim: "\(marker)   \(target.fragments[index])")
+                    }
+                    .disabled(value.wrappedValue.contains(marker))
+                }
+            }
+            .controlSize(.small).fixedSize()
+            .disabled(draft.request != nil || changedMarkers)
+            .help("在\(english ? "英文" : "中文")光标处插入标记。确认替换时会还原为原来的 LaTeX。")
+        }
+    }
+
+    private func textBox(_ value: Binding<String>, label: String, english: Bool) -> some View {
+        DraftEditor(text: value, label: label, field: english ? englishField : chineseField)
             .frame(minHeight: 42, idealHeight: 90, maxHeight: .infinity)
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
             .overlay(RoundedRectangle(cornerRadius: 7).stroke(.quaternary))
@@ -243,13 +305,20 @@ struct WritingDraftPane: View {
 
     private var footer: some View {
         let target = model.writingTarget
+        let problem = draft.hasEnglish ? target?.markerProblem(in: draft.english) : nil
         return HStack(spacing: 6) {
-            if draft.inputChanged {
+            if changedMarkers {
+                Text("公式或引用已变，请选回原句或清空草稿。").foregroundStyle(.orange)
+            } else if draft.inputChanged {
                 Text("中文已改，请重新翻译。")
             } else if retarget && model.writingTarget != nil {
                 Text("位置已变")
                 Button("改用当前位置") { draft.destination = model.writingTarget }
                     .controlSize(.small)
+            } else if let problem {
+                Text(problem).foregroundStyle(.orange)
+            } else if let target, !target.fragments.isEmpty {
+                Text(draft.hasEnglish ? "将保留 \(target.fragments.count) 处公式与引用。" : "点「公式与引用」插入标记，每个用一次。")
             } else if mode == .api && !translation.isAPIConfigured {
                 Button("配置翻译 API…", action: settings).controlSize(.small)
             } else if draft.hasEnglish {
@@ -260,20 +329,92 @@ struct WritingDraftPane: View {
             Spacer(minLength: 0)
             Button(target.map { $0.replacesText ? "确认替换" : "确认插入" } ?? "确认写入") {
                 guard let target, target == model.writingTarget, draft.hasEnglish,
-                      !draft.inputChanged, draft.request == nil, !retarget else { return }
+                      !draft.inputChanged, draft.request == nil, !retarget, !changedMarkers else { return }
                 do {
                     try model.applyEnglish(draft.english, to: target, editor: editor)
                     draft.clear()
                 } catch { draft.error = error.localizedDescription }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(!draft.hasEnglish || draft.inputChanged || draft.request != nil || retarget || model.writingTarget == nil)
+            .disabled(!draft.hasEnglish || draft.inputChanged || draft.request != nil || retarget || changedMarkers || problem != nil || target == nil)
         }
         .font(.caption)
         .foregroundStyle(.secondary)
     }
 
     private func translate() {
+        guard !changedMarkers else { return }
         draft.translate(using: mode, translator: translation, to: model.writingTarget)
+    }
+}
+
+/// Let NSTextView own its caret. Reapplying a SwiftUI TextSelection while a
+/// paste or IME commit is in flight can move the insertion point backwards.
+private struct DraftEditor: NSViewRepresentable {
+    @Binding var text: String
+    let label: String
+    let field: Field
+
+    @MainActor final class Field {
+        weak var editor: NSTextView?
+
+        func focus() {
+            if let editor { editor.window?.makeFirstResponder(editor) }
+        }
+
+        func insert(_ marker: String) {
+            focus()
+            guard let editor, editor.isEditable, !editor.hasMarkedText() else { return }
+            let end = NSMaxRange(editor.selectedRange())
+            guard end <= editor.string.utf16.count else { return }
+            editor.breakUndoCoalescing()
+            editor.insertText(marker, replacementRange: NSRange(location: end, length: 0))
+            editor.breakUndoCoalescing()
+            editor.scrollRangeToVisible(editor.selectedRange())
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var text: Binding<String>
+        init(_ text: Binding<String>) { self.text = text }
+
+        func textDidChange(_ notification: Notification) {
+            guard let editor = notification.object as? NSTextView, !editor.hasMarkedText() else { return }
+            if text.wrappedValue != editor.string { text.wrappedValue = editor.string }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator($text) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSTextView.scrollableTextView()
+        scroll.drawsBackground = false
+        scroll.autohidesScrollers = true
+        guard let editor = scroll.documentView as? NSTextView else { return scroll }
+        editor.drawsBackground = false
+        editor.isRichText = false
+        editor.allowsUndo = true
+        editor.isAutomaticSpellingCorrectionEnabled = false
+        editor.isAutomaticTextReplacementEnabled = false
+        editor.isAutomaticQuoteSubstitutionEnabled = false
+        editor.isAutomaticDashSubstitutionEnabled = false
+        editor.font = .systemFont(ofSize: 14)
+        editor.textContainerInset = NSSize(width: 4, height: 7)
+        editor.setAccessibilityLabel(label)
+        editor.delegate = context.coordinator
+        field.editor = editor
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let editor = scroll.documentView as? NSTextView else { return }
+        context.coordinator.text = $text
+        editor.isEditable = context.environment.isEnabled
+        guard !editor.hasMarkedText(), editor.string != text else { return }
+        editor.undoManager?.removeAllActions(withTarget: editor)
+        editor.string = text
+        let start = NSRange(location: 0, length: 0)
+        editor.setSelectedRange(start)
+        editor.scrollRangeToVisible(start)
     }
 }

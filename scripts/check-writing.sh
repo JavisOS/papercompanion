@@ -12,5 +12,6 @@ check() {
     "$scratch/$test"
 }
 check passage Sources/WritingPassage.swift
+check sentence Sources/WritingSentence.swift
 check workspace Sources/{WritingWorkspaceModel,WritingReplacement,WritingPassage,WritingHistory,WritingProjectItem,LatexToolchain,ForwardSyncRefinement}.swift
 check english Sources/{ReaderModel,PaperData,PaperAPI,PaperFileWatcher,PaperAnnotations,ReadingPosition,ExplanationData,ExplanationModel,ExplanationPaperSearch,ExplanationWebAPI,PDFEquation,PDFSelectionLayout,ProtectedProse,VocabularyBook,VocabularyDiscovery,VocabularyExtraction,VocabularyHistory,VocabularyLegacy,VocabularySampling}.swift

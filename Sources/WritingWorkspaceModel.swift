@@ -467,10 +467,9 @@ final class WritingWorkspaceModel: ObservableObject {
     }
 
     private func setWritingTarget(file: URL, range: NSRange) {
-        var next = WritingTarget(session: session, revision: revision, file: file, text: sourceText, range: range)
-        if next != nil && range.length > 0 && !WritingPassage.isProse(range, in: sourceText, manual: true) { next = nil }
+        let next = WritingTarget(session: session, revision: revision, file: file, text: sourceText, range: range)
         if next != writingTarget { writingTarget = next }
-        writingHint = next == nil ? "请在 .tex 源码中只选正文，避开命令、公式和引用。" : nil
+        writingHint = next == nil ? "请在源码中选择正文，避开不完整的公式和复杂命令。" : nil
     }
 
     func applyEnglish(_ english: String, to target: WritingTarget, editor: WritingEditorConnection) throws {
@@ -480,9 +479,11 @@ final class WritingWorkspaceModel: ObservableObject {
               buffer.matchesSavedData(try Data(contentsOf: target.file)) else {
             throw WritingEditError("源码已变化或尚未保存。请核对磁盘版本，重新选中要改的文字。")
         }
-        guard WritingPassage.isProse(target.range, in: sourceText, manual: true) else {
+        guard WritingTarget(session: session, revision: revision, file: target.file,
+                            text: sourceText, range: target.range) == target else {
             throw WritingEditError("当前位置可能在命令、公式或引用里。请在源码中重新选择正文。")
         }
+        if let problem = target.markerProblem(in: english) { throw WritingEditError(problem) }
         let replacement = target.replacement(for: english, in: sourceText)
         guard !replacement.isEmpty, !replacement.utf8.elementsEqual(target.original.utf8),
               let range = Range(target.range, in: sourceText) else {
@@ -526,6 +527,13 @@ final class WritingWorkspaceModel: ObservableObject {
                 }
                 if let existing = self.buffers[file], !existing.matchesSavedData(try Data(contentsOf: file)) {
                     throw WorkspaceError("源码已在别处修改。请重新载入并编译后再定位。")
+                }
+                // An unopened subfile has no buffer to compare. A changed
+                // citation key can look the same as the old rendered number.
+                if selectedText != nil,
+                   let modified = try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date,
+                   modified > build.startedAt {
+                    throw WorkspaceError("源码在本次编译后有变化。请重新编译 PDF 后再选择。")
                 }
                 guard self.trySelect(file) else {
                     self.writingHint = "无法打开对应文件，请手动选择源码。"

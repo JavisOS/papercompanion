@@ -52,6 +52,11 @@ struct CheckWritingPassage {
         check("model", "models")
         check("value", "prevalue")
         check("same target", "same target\nsame target", line: 2)
+        let repeatedVariable = "We measure k distances in this trial."
+        let typesetVariable = "We measure $k$ distances in this trial."
+        check(repeatedVariable, typesetVariable, typesetVariable)
+        check(repeatedVariable, repeatedVariable + "\n" + typesetVariable)
+        check(repeatedVariable, typesetVariable + "\n" + repeatedVariable)
         check("very very", "very very very")
         check("An idea", "An idea.\n\n\n\nDifferent paragraph.", line: 5)
         check("Snippet", "Snippet", line: 0)
@@ -64,6 +69,44 @@ struct CheckWritingPassage {
         let repeated = "Present evidence.\nOther.\nOther.\nOther.\nPresent evidence."
         let range = WritingPassage.match("Present evidence.", in: repeated, nearLine: 5)
         precondition(range == (repeated as NSString).range(of: "Present evidence.", options: .backwards))
+        // PDFKit can join an inline variable to the next word, break a long
+        // word across lines and render a label as a numbered reference.
+        let sample = #"The sample assumes $n$ pixels in $m$ rows yield a density $d=n/(\sigma+m)$, where the parameter $\sigma$ controls the layout (\cref{sec:grid})."#
+        let samplePDF = "The sample assumes npixels in mrows yield a den-\nsity d= n/(σ+ m), where the parameter σcontrols\nthe layout (Section 1)."
+        let mixedSource = "🐾 Intro.\r\n" + sample + " Another sentence."
+        let expected = (mixedSource as NSString).range(of: sample)
+        for line in [1, 2] {
+            precondition(WritingPassage.match(samplePDF, in: mixedSource, nearLine: line) == expected)
+        }
+        let withEmoji = "📚 " + sample
+        let parts = WritingPassage.protectedParts(in: withEmoji)
+        precondition(parts?.map { (withEmoji as NSString).substring(with: $0) } ==
+                     ["$n$", "$m$", #"$d=n/(\sigma+m)$"#, #"$\sigma$"#, #"\cref{sec:grid}"#])
+        precondition(WritingPassage.protectedParts(in: #"Ordinary text with 5\%."#) == [])
+        for invalid in [#"$x"#, #"$$x$$"#, #"\(x"#, #"$\unknown{x}$"#, #"$x{y$"#, #"$x%y$"#,
+                        #"\label{foo}"#, #"\citep{unfinished"#, #"\input{draft}"#, #"words % comment"#] {
+            precondition(WritingPassage.protectedParts(in: invalid) == nil, invalid)
+        }
+        for (rendered, tex) in [
+            ("We found z = Ct+ ρ on the training set.", #"We found \(z = C t + \rho\) on the training set."#),
+            ("We follow earlier work (Doe et al., 2022) on data.", #"We follow earlier work \citep{doe} on data."#),
+            ("The index from Section 1 affects results.", #"The index from Section~\ref{sec:model} affects results."#),
+            ("The rate α1 improves by 5%.", #"The rate $\alpha_1$ improves by $5\%$."#),
+            ("We calculate\nk\nx =\nκ+t over all trials.", #"We calculate $x=\frac{k}{\kappa+t}$ over all trials."#)
+        ] {
+            precondition(WritingPassage.match(rendered, in: tex, nearLine: 1) ==
+                         NSRange(location: 0, length: tex.utf16.count), rendered)
+        }
+        for invalid in [sample + "\n" + sample, "% " + sample, "\\custom{" + sample + "}",
+                        "\\begin{verbatim}" + sample + "\\end{verbatim}",
+                        sample.replacingOccurrences(of: "$n$", with: "$r$"),
+                        sample.replacingOccurrences(of: "$m$", with: #"\custom{t}"#),
+                        sample.replacingOccurrences(of: "yield", with: "ignored words yield")] {
+            precondition(WritingPassage.match(samplePDF, in: invalid, nearLine: 1) == nil)
+        }
+        precondition(WritingPassage.match("The x test.", in: "The $x$ test.", nearLine: 1) == nil)
+        precondition(WritingPassage.match("We use k time", in: "We use $k$ times.", nearLine: 1) == nil)
+
         print("Writing passage checks passed.")
     }
 }

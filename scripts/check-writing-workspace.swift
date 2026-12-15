@@ -33,7 +33,8 @@ struct CheckWritingWorkspace {
         \end{document}
         """#
         let passage = "We compare two models on a task with three\nseparate data sets and measure how often they agree."
-        let source = "\\noindent\n\(passage)\n\nSame claim. Same claim.\n\nValues $x+y$ are reported.\n\n"
+        let mixed = #"We divide $x$ by $y$ to obtain the ratio $r=x/y$."#
+        let source = "\\noindent\n\(passage)\n\nSame claim. Same claim.\n\nValues $x+y$ are reported.\n\n\(mixed)\n\n"
         let other = "These results support the claim.\n\n"
         try preamble.write(to: main, atomically: true, encoding: .utf8)
         try source.write(to: intro, atomically: true, encoding: .utf8)
@@ -81,10 +82,38 @@ struct CheckWritingWorkspace {
 
         model.selectForWriting(file: intro, range: (source as NSString).range(of: "$x+y$"))
         precondition(model.writingTarget == nil)
+        model.selectForWriting(file: intro, range: (source as NSString).range(of: "\n\n"))
+        precondition(model.writingTarget == nil)
+        let mixedStart = text.range(of: "We divide").location
+        let mixedEnd = text.range(of: ".", range: NSRange(location: mixedStart, length: text.length - mixedStart))
+        let mixedPDF = page.selection(for: NSRange(location: mixedStart, length: NSMaxRange(mixedEnd) - mixedStart))!
+        let rows = mixedPDF.selectionsByLine()
+        try await jump(location(rows.first!, page: page, number: 1), selected: mixedPDF.string!,
+                       end: location(rows.last!, page: page, number: 1))
+        let protected = model.writingTarget!
+        precondition(protected.original == mixed && protected.fragments == ["$x$", "$y$", "$r=x/y$"])
+        precondition(protected.template == "We divide [[1]] by [[2]] to obtain the ratio [[3]].")
+        precondition(protected.replacement(for: protected.template, in: source) == mixed)
+        let revised = #"The ratio [[3]] divides [[1]] by [[2]] with 5% error. \input{file}"#
+        precondition(protected.replacement(for: revised, in: source)
+                     == #"The ratio $r=x/y$ divides $x$ by $y$ with 5\% error. \textbackslash{}input\{file\}"#)
+        for invalid in ["Forgot all math.", "Unknown [[1]] [[2]] [[4]].", "Missing [[1]] [[2]].",
+                        "Duplicate [[1]] [[2]] [[2]] [[3]].", "[[1]] [[2]] [[3]]", "Malformed [[1]] [[2]] [[3]] [[."] {
+            precondition(protected.markerProblem(in: invalid) != nil && protected.replacement(for: invalid, in: source).isEmpty)
+        }
+        let linked = #"We refer to the sample in Section~\ref{sec:sample} with a 5\% margin."#
+        let ref = WritingTarget(session: UUID(), revision: 1, file: intro, text: linked,
+                                range: NSRange(location: 0, length: linked.utf16.count))!
+        precondition(ref.replacement(for: ref.template, in: linked) == linked)
+        for enclosingSource in ["% \(mixed)", "\\label{\(mixed)}", "\\begin{equation}\(mixed)\\end{equation}"] {
+            precondition(WritingTarget(session: UUID(), revision: 1, file: intro, text: enclosingSource,
+                                       range: (enclosingSource as NSString).range(of: mixed)) == nil)
+        }
         model.selectForWriting(file: intro, range: NSRange(location: expected.location, length: 0))
         let cursor = model.writingTarget!
         precondition(!cursor.replacesText && cursor.original.isEmpty)
         precondition(cursor.replacement(for: "First, we establish a baseline.", in: source) == "First, we establish a baseline. ")
+        precondition(cursor.replacement(for: "Old marker [[1]].", in: source).isEmpty)
         let escaped = cursor.replacement(for: #"  50% & $10 #a_b {c} \input ~ ^  "#, in: source)
         precondition(escaped == ##"50\% \& \$10 \#a\_b \{c\} \textbackslash{}input \textasciitilde{} \textasciicircum{}"##)
         model.selectForWriting(file: intro, range: (source as NSString).range(of: "x+y"))
@@ -130,6 +159,14 @@ struct CheckWritingWorkspace {
         let untouchedMain = try String(contentsOf: main, encoding: .utf8)
         let untouchedSibling = try String(contentsOf: results, encoding: .utf8)
         precondition(untouchedMain == preamble && untouchedSibling == other)
+        let changedSibling = other + "% Edited outside the workspace.\n"
+        try changedSibling.write(to: results, atomically: true, encoding: .utf8)
+        model.selectSource(results)
+        model.selectSource(main)
+        try await wait { !model.isBuilding }
+        model.jumpFromPDF(pageNumber: 2, x: next.x, y: next.y, selectedText: other)
+        try await wait { model.errorMessage != nil || model.writingTarget != nil }
+        precondition(model.errorMessage != nil && model.writingTarget == nil)
         print("Writing workspace checks passed.")
     }
 

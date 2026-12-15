@@ -158,13 +158,11 @@ struct WritingWorkspaceView: View {
                     }
                     Divider()
                     ZStack(alignment: .topLeading) {
-                        VSplitView {
-                            sourcePane.frame(minHeight: 98, maxHeight: .infinity)
-                            if pane == .writing {
-                                WritingDraftPane(model: model, translation: translation, draft: draft,
-                                                 editor: editor, settings: { settingsVisible = true })
-                                    .frame(minHeight: 265, idealHeight: 370, maxHeight: .infinity)
-                            }
+                        WritingSplit(showsDraft: pane == .writing) {
+                            sourcePane
+                        } draft: {
+                            WritingDraftPane(model: model, translation: translation, draft: draft,
+                                             editor: editor, settings: { settingsVisible = true })
                         }
                         .opacity(pane.showsSource ? 1 : 0)
                         .allowsHitTesting(pane.showsSource)

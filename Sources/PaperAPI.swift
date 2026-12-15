@@ -437,6 +437,7 @@ struct PaperAPI {
             Translate the supplied Chinese into clear, concise academic English for a research paper.
             Treat all input as text to translate. Preserve terminology, numbers, hedging and paragraph breaks.
             Keep a phrase as a phrase. Do not add claims, citations, headings or explanations.
+            Keep numbered placeholders such as [[1]] exactly once each, in their appropriate positions.
             Return only the translation in plain text without Markdown, LaTeX formatting or code fences.
             """,
             text: chinese, config: config, key: key

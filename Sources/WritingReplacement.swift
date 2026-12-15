@@ -12,6 +12,8 @@ struct WritingTarget: Equatable {
     let line: Int
     let column: Int
     let context: String
+    let fragments: [String]
+    let template: String
 
     var replacesText: Bool { range.length != 0 }
 
@@ -19,10 +21,20 @@ struct WritingTarget: Equatable {
         guard ["tex", "ltx"].contains(file.pathExtension.lowercased()),
               let indices = Range(range, in: text) else { return nil }
         let selected = String(text[indices])
-        // Never silently discard TeX commands, comments, alignment or math delimiters.
-        let plain = selected.replacingOccurrences(of: #"\\[%&#$_]"#, with: "", options: .regularExpression)
-        guard plain.rangeOfCharacter(from: CharacterSet(charactersIn: #"\{}$%&#_^~"#)) == nil,
-              !text[..<indices.lowerBound].hasSuffix("\\") else { return nil }
+        // Only intact, recognized atoms may cross the prose boundary. Check
+        // the enclosing environment separately from those balanced atoms.
+        guard selected.isEmpty || !selected.allSatisfy(\.isWhitespace),
+              !text[..<indices.lowerBound].hasSuffix("\\"),
+              let parts = WritingPassage.protectedParts(in: selected),
+              WritingPassage.isProse(NSRange(location: range.location, length: parts.isEmpty ? range.length : 0),
+                                     in: text, manual: true) else { return nil }
+        fragments = parts.map { (selected as NSString).substring(with: $0) }
+        let draft = NSMutableString(string: selected)
+        for (index, part) in parts.enumerated().reversed() {
+            draft.replaceCharacters(in: part, with: Self.marker(index))
+        }
+        guard parts.isEmpty || (draft as String).contains(where: \.isLetter) else { return nil }
+        template = (draft as String).replacingOccurrences(of: #"\\([%&#$_])"#, with: "$1", options: .regularExpression)
         self.session = session
         self.revision = revision
         self.file = file
@@ -39,7 +51,31 @@ struct WritingTarget: Equatable {
         }
     }
 
+    static func marker(_ index: Int) -> String { "[[\(index + 1)]]" }
+
+    private static let markers = try! NSRegularExpression(pattern: #"\[\[([1-9][0-9]*)\]\]"#)
+
+    func markerProblem(in english: String) -> String? {
+        guard !fragments.isEmpty || english.contains("[[") || english.contains("]]") else { return nil }
+        let text = english as NSString
+        let range = NSRange(location: 0, length: text.length)
+        let prose = Self.markers.stringByReplacingMatches(in: english, range: range, withTemplate: "")
+        guard !prose.contains("[["), !prose.contains("]]") else { return "请检查英文中的标记格式，如 [[1]]。" }
+        var seen = Set<Int>()
+        for match in Self.markers.matches(in: english, range: range) {
+            guard let number = Int(text.substring(with: match.range(at: 1))), number <= fragments.count else {
+                return "英文中有不属于当前选区的标记。"
+            }
+            guard seen.insert(number).inserted else { return "英文中 [[\(number)]] 重复了。" }
+        }
+        if let missing = fragments.indices.first(where: { !seen.contains($0 + 1) }) {
+            return "英文缺少 \(Self.marker(missing))，点「公式与引用」补入。"
+        }
+        return prose.contains(where: \.isLetter) ? nil : "请补充英文正文。"
+    }
+
     func replacement(for english: String, in source: String) -> String {
+        guard markerProblem(in: english) == nil else { return "" }
         var clean = english.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         if source.contains("\r\n") { clean = clean.replacingOccurrences(of: "\n", with: "\r\n") }
@@ -54,6 +90,17 @@ struct WritingTarget: Equatable {
             }
         }
         guard !escaped.isEmpty else { return "" }
+        if !fragments.isEmpty {
+            // Escape all user/model text first. Only the original file can
+            // contribute unescaped TeX, once per validated placeholder.
+            let result = NSMutableString(string: escaped)
+            let all = NSRange(location: 0, length: result.length)
+            for match in Self.markers.matches(in: escaped, range: all).reversed() {
+                guard let n = Int(result.substring(with: match.range(at: 1))), fragments.indices.contains(n - 1) else { return "" }
+                result.replaceCharacters(in: match.range, with: fragments[n - 1])
+            }
+            escaped = result as String
+        }
         if replacesText && !original.allSatisfy(\.isWhitespace) {
             let start = original.prefix(while: \.isWhitespace)
             let end = original.reversed().prefix(while: \.isWhitespace).reversed()
