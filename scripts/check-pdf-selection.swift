@@ -40,6 +40,8 @@ struct CheckPDFSelection {
         precondition(PDFSelectionLayout(selection: onlyGutter).blocks.isEmpty,
                      "A selection containing only a gutter label should have no output")
         checkInlineVariables()
+        checkPositionedVariables()
+        checkWrappedWords()
         print("PDF selection checks passed")
     }
 
@@ -67,7 +69,7 @@ struct CheckPDFSelection {
 
     private static func makeVariableFixture(gap: Int) -> PDFDocument {
         // Use explicit TJ offsets so PDFKit sees a visual gap without a space character.
-        let content = """
+        variablePDF("""
         BT
         60 700 Td /I 10 Tf (k) Tj /R 10 Tf [-\(gap) (errors in)] TJ
         /I 10 Tf [-250 (t)] TJ /R 10 Tf [-\(gap) (steps.)] TJ
@@ -75,12 +77,57 @@ struct CheckPDFSelection {
         0 -12 Td /I 10 Tf (k) Tj /R 10 Tf (ernels and text.) Tj
         0 -12 Td /I 10 Tf (k) Tj /R 10 Tf (-fold trials with keys and trends.) Tj
         ET
-        """
+        """)
+    }
+
+    private static func checkPositionedVariables() {
+        // TeX can place adjacent runs with independent text matrices. The k
+        // and x glyphs advance 4.44 pt, leaving a 1.20 pt gap before prose.
+        let document = variablePDF("""
+        BT
+        /I 10 Tf 1 0 0 1 60 700 Tm [(k)] TJ /R 10 Tf 0.98 0 0 1 65.64 700 Tm [(errors in)] TJ
+        /I 10 Tf [-250 (t)] TJ /R 10 Tf [-120 (steps.)] TJ
+        /I 10 Tf 1 0 0 1 60 688 Tm [(x)] TJ /R 10 Tf 1.007 0 0 1 65.64 688 Tm [(rather)-247(than a constant.)] TJ
+        /I 10 Tf 1 0 0 1 60 676 Tm (k) Tj /R 10 Tf 1 0 0 1 64.44 676 Tm (ernels stay joined.) Tj
+        /I 10 Tf 1 0 0 1 60 664 Tm (t) Tj /R 10 Tf 1 0 0 1 63.98 652 Tm (rail lines.) Tj
+        ET
+        """)
+        let page = document.page(at: 0)!
+        let selection = page.selection(for: page.bounds(for: .cropBox))!
+        let full = prose(from: selection)
+        precondition(full.contains("k errors in t steps.") && full.contains("x rather than a constant."),
+                     "Lost spaces between positioned runs: \(full)")
+        precondition(full.contains("kernels stay joined."), "Font change split a word: \(full)")
+        let spacing = PDFWordSpacing(page: page)
+        precondition(spacing.insertingSpaces(in: "trail") == "trail", "A new baseline must break the candidate pair")
+        let first = prose(from: selection.selectionsByLine()[0])
+        precondition(ProtectedProse(first).text == "[[ZJ0]] errors in [[ZJ1]] steps.")
+    }
+
+    private static func checkWrappedWords() {
+        let document = variablePDF("""
+        BT /R 10 Tf 60 700 Td (We expect a measure-) Tj
+        0 -12 Td (ment from a well-) Tj
+        0 -12 Td (known instrument.) Tj
+        0 -12 Td (Two spellings of data-) Tj
+        0 -12 Td (base occur in this example.) Tj ET
+        """)
+        let reference = variablePDF("BT /R 10 Tf 60 700 Td (Measurement database data-base) Tj ET")
+        document.insert(reference.page(at: 0)!, at: 1)
+        let page = document.page(at: 0)!
+        let selection = page.selection(for: page.bounds(for: .cropBox))!
+        let text = prose(from: selection)
+        precondition(text.contains("measurement from a well-known instrument."), text)
+        precondition(text.contains("data-base occur"), text)
+    }
+
+    private static func variablePDF(_ content: String) -> PDFDocument {
         let objects = [
             "<< /Type /Catalog /Pages 2 0 R >>",
             "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /I 4 0 R /R 5 0 R >> >> /Contents 6 0 R >>",
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Italic >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Italic /FirstChar 107 /LastChar 120 "
+                + "/Widths [444 278 722 500 500 500 500 389 389 278 500 444 667 444] >>",
             "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>",
             "<< /Length \(content.utf8.count) >>\nstream\n\(content)\nendstream"
         ]

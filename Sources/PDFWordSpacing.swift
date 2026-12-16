@@ -20,10 +20,24 @@ struct PDFWordSpacing {
         let reset: CGPDFOperatorCallback = { scanner, info in
             guard let state = info?.assumingMemoryBound(to: Scan.self),
                   state.pointee.consume(1, scanner) else { return }
-            state.pointee.reset()
+            state.pointee.move(to: nil)
         }
-        for op in ["BT", "ET", "Td", "TD", "Tm", "T*", "'", "\"", "Q", "Do"] {
+        for op in ["ET", "T*", "'", "\"", "Q", "q", "cm", "Do", "Ts", "Tz", "Tc"] {
             CGPDFOperatorTableSetCallback(table, op, reset)
+        }
+        CGPDFOperatorTableSetCallback(table, "BT") { scanner, info in
+            guard let state = info?.assumingMemoryBound(to: Scan.self),
+                  state.pointee.consume(1, scanner) else { return }
+            state.pointee.move(to: nil)
+            state.pointee.move(to: .identity)
+        }
+        CGPDFOperatorTableSetCallback(table, "Tm") { scanner, info in
+            info?.assumingMemoryBound(to: Scan.self).pointee.position(scanner, relative: false)
+        }
+        for op in ["Td", "TD"] {
+            CGPDFOperatorTableSetCallback(table, op) { scanner, info in
+                info?.assumingMemoryBound(to: Scan.self).pointee.position(scanner, relative: true)
+            }
         }
         CGPDFOperatorTableSetCallback(table, "Tf") { scanner, info in
             var name: UnsafePointer<CChar>?
@@ -32,6 +46,7 @@ struct PDFWordSpacing {
                   state.pointee.consume(1, scanner), CGPDFScannerPopNumber(scanner, &size),
                   CGPDFScannerPopName(scanner, &name), let name else { return }
             state.pointee.font = String(cString: name)
+            state.pointee.size = size
         }
         CGPDFOperatorTableSetCallback(table, "Tj") { scanner, info in
             var string: CGPDFStringRef?
@@ -73,11 +88,64 @@ struct PDFWordSpacing {
         // intact word elsewhere on the page, so discard all their hints.
         var remaining = 65_536
         var font = ""
+        var size: CGFloat = 0
         var candidates: [String: Int] = [:]
         var intact: Set<String> = []
         private var previous: (word: String, font: String)?
         private var bytes: [UInt8] = []
         private var wordFont = ""
+        private var line: CGAffineTransform?
+        private var atOrigin = false
+        private var letterEnd: (x: CGFloat, y: CGFloat, em: CGFloat)?
+
+        // TeX with font expansion can place the math and the next word
+        // independently, using a new text matrix instead of a TJ advance.
+        mutating func position(_ scanner: CGPDFScannerRef, relative: Bool) {
+            guard consume(1, scanner) else { return }
+            var m = CGAffineTransform.identity
+            guard CGPDFScannerPopNumber(scanner, &m.ty), CGPDFScannerPopNumber(scanner, &m.tx) else {
+                move(to: nil)
+                return
+            }
+            if relative {
+                move(to: line?.translatedBy(x: m.tx, y: m.ty))
+            } else if CGPDFScannerPopNumber(scanner, &m.d), CGPDFScannerPopNumber(scanner, &m.c),
+                      CGPDFScannerPopNumber(scanner, &m.b), CGPDFScannerPopNumber(scanner, &m.a),
+                      m.b == 0, m.c == 0, m.a > 0, m.d > 0 {
+                move(to: m)
+            } else {
+                move(to: nil)
+            }
+        }
+
+        mutating func move(to next: CGAffineTransform?) {
+            let end = letterEnd
+            line = next
+            atOrigin = next != nil
+            letterEnd = nil
+            guard let end, let next, abs(next.ty - end.y) < end.em * 0.05,
+                  (0.10...0.70).contains((next.tx - end.x) / end.em) else {
+                reset()
+                return
+            }
+            // finishWord still requires a font change and an unambiguous spelling.
+            finishWord()
+        }
+
+        private func advance(of byte: UInt8, _ scanner: CGPDFScannerRef) -> CGFloat? {
+            let stream = CGPDFScannerGetContentStream(scanner)
+            var dictionary: CGPDFDictionaryRef?
+            var widths: CGPDFArrayRef?
+            var first: CGPDFInteger = 0
+            var width: CGPDFReal = 0
+            guard let resource = CGPDFContentStreamGetResource(stream, "Font", font),
+                  CGPDFObjectGetValue(resource, .dictionary, &dictionary), let dictionary,
+                  CGPDFDictionaryGetInteger(dictionary, "FirstChar", &first), (0...Int(byte)).contains(first),
+                  CGPDFDictionaryGetArray(dictionary, "Widths", &widths), let widths,
+                  Int(byte) - first < CGPDFArrayGetCount(widths),
+                  CGPDFArrayGetNumber(widths, Int(byte) - first, &width), width > 0 else { return nil }
+            return width / 1000
+        }
 
         mutating func consume(_ count: Int, _ scanner: CGPDFScannerRef) -> Bool {
             guard count <= remaining else {
@@ -97,10 +165,12 @@ struct PDFWordSpacing {
                 if CGPDFArrayGetString(array, i, &string), let string {
                     read(string, scanner)
                     if remaining < 0 { return }
-                } else if CGPDFArrayGetNumber(array, i, &shift), shift <= -100 {
+                } else if CGPDFArrayGetNumber(array, i, &shift), shift != 0 {
+                    atOrigin = false
+                    letterEnd = nil
                     // TJ advances are negative thousandths of an em. Ignore
                     // ordinary kerning and keep only space-sized advances.
-                    finishWord()
+                    if shift <= -100 { finishWord() }
                 }
             }
         }
@@ -108,6 +178,14 @@ struct PDFWordSpacing {
         mutating func read(_ string: CGPDFStringRef, _ scanner: CGPDFScannerRef) {
             guard consume(CGPDFStringGetLength(string) + 1, scanner),
                   let ptr = CGPDFStringGetBytePtr(string) else { return }
+            letterEnd = nil
+            if atOrigin, let line, size > 0, CGPDFStringGetLength(string) == 1,
+               (65...90).contains(ptr[0]) || (97...122).contains(ptr[0]),
+               let advance = advance(of: ptr[0], scanner) {
+                let em = size * line.a
+                letterEnd = (line.tx + advance * em, line.ty, em)
+            }
+            atOrigin = false
             for byte in UnsafeBufferPointer(start: ptr, count: CGPDFStringGetLength(string)) {
                 if (65...90).contains(byte) || (97...122).contains(byte) {
                     if bytes.isEmpty { wordFont = font }

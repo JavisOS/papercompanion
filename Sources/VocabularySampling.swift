@@ -61,7 +61,8 @@ struct VocabularyIndex {
                 guard let page = document.page(at: index), (1...30_000).contains(page.numberOfCharacters),
                       let selection = page.selection(for: page.bounds(for: .cropBox)) else { return }
                 let joins = lineBreakJoins(in: page.string ?? "")
-                for block in PDFSelectionLayout(selection: selection).blocks {
+                // Keep the index's own spelling pass so old sentence fingerprints remain available.
+                for block in PDFSelectionLayout(selection: selection, rejoinWrappedWords: false).blocks {
                     guard case .prose(let text) = block else { continue }
                     if text.range(of: #"(?i)^(?:\d+\.?\s+)?(?:references|bibliography|works cited)\b"#,
                                   options: .regularExpression) != nil { break }

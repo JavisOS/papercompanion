@@ -25,7 +25,7 @@ struct PDFSelectionLayout {
         return (String(text[markerRange]), body)
     }
 
-    init(selection: PDFSelection) {
+    init(selection: PDFSelection, rejoinWrappedWords: Bool = true) {
         let lines = selection.selectionsByLine().compactMap(Line.init(selection:))
         if lines.isEmpty {
             let text = normalizeSelection(selection.string ?? "")
@@ -82,7 +82,19 @@ struct PDFSelectionLayout {
                     && Self.continuesSentence(from: previous, to: current)
             })
             let boundary = output.count
-            Self.appendPage(ordered, continuingAt: columnContinuations, to: &output)
+            var spellings = Set<String>()
+            if rejoinWrappedWords && ordered.contains(where: { $0.text.hasSuffix("-") || $0.text.hasSuffix("‐") }) {
+                // Only inspect already loaded lines. No document search or network lookup.
+                for nearby in [geometry] + neighbors {
+                    for line in nearby.lines {
+                        let words = line.text.lowercased().split { !$0.isLetter && $0 != "-" && $0 != "‐" }
+                        for word in words where word.count >= 4 && word.last?.isLetter == true {
+                            spellings.insert(String(word).replacingOccurrences(of: "‐", with: "-"))
+                        }
+                    }
+                }
+            }
+            Self.appendPage(ordered, continuingAt: columnContinuations, spellings: spellings, to: &output)
             if let preceding, preceding.isLastBodyLine, firstBodyLine,
                let pageIndex, pageIndex != NSNotFound, preceding.index == pageIndex - 1,
                Self.continuesSentence(from: preceding.line, to: first),
@@ -522,7 +534,8 @@ struct PDFSelectionLayout {
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func appendPage(_ lines: [Line], continuingAt transitions: Set<Int>, to output: inout [Block]) {
+    private static func appendPage(_ lines: [Line], continuingAt transitions: Set<Int>,
+                                   spellings: Set<String>, to output: inout [Block]) {
         let prose = lines.filter(\.hasProse)
         let height = min(30, max(6, median(prose.map { $0.bounds.height }) ?? 10))
         let pitches = zip(lines, lines.dropFirst()).compactMap { previous, next -> CGFloat? in
@@ -571,7 +584,19 @@ struct PDFSelectionLayout {
                    startsParagraph(line, after: lines[index - 1], height: height, gap: paragraphGap) {
                     flushProse()
                 }
-                proseLines.append(spacing.insertingSpaces(in: line.textWithScripts()))
+                let current = spacing.insertingSpaces(in: line.textWithScripts())
+                if !spellings.isEmpty, let prior = proseLines.last, prior.last == "-" || prior.last == "‐" {
+                    let left = prior.dropLast().reversed().prefix(while: \.isLetter).reversed()
+                    let right = current.prefix(while: \.isLetter)
+                    if left.count >= 2, right.count >= 2, right.first?.isLowercase == true,
+                       spellings.contains((String(left) + right).lowercased()),
+                       !spellings.contains((String(left) + "-" + right).lowercased()) {
+                        proseLines[proseLines.count - 1] = String(prior.dropLast()) + current
+                        index += 1
+                        continue
+                    }
+                }
+                proseLines.append(current)
                 index += 1
             }
         }
