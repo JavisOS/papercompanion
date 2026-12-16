@@ -39,7 +39,59 @@ struct CheckPDFSelection {
         let onlyGutter = second.selection(for: secondText.range(of: "061"))!
         precondition(PDFSelectionLayout(selection: onlyGutter).blocks.isEmpty,
                      "A selection containing only a gutter label should have no output")
+        checkInlineVariables()
         print("PDF selection checks passed")
+    }
+
+    private static func checkInlineVariables() {
+        // Different PDFKit versions infer spaces at different glyph distances.
+        for gap in [120, 180] {
+            let document = makeVariableFixture(gap: gap)
+            let page = document.page(at: 0)!
+            let selection = page.selection(for: page.bounds(for: .cropBox))!
+            let first = prose(from: selection.selectionsByLine()[0])
+            precondition(first == "k errors in t steps.", "Missing or doubled variable spacing: \(first)")
+            let protected = ProtectedProse(first)
+            precondition(protected.text == "[[ZJ0]] errors in [[ZJ1]] steps.")
+            precondition(protected.restoringMath(in: "[[ZJ1]] 步中出现 [[ZJ0]] 次错误。") == "t 步中出现 k 次错误。")
+            precondition(protected.restoringMath(in: "[[[ZJ1]]步中的[[ZJ0]]次错误。") == "t 步中的 k 次错误。")
+            precondition(protected.restoringMath(in: "[[[ZJ1]]]步中的[[ZJ0]]次错误。") == "[t]步中的 k 次错误。")
+
+            let full = prose(from: selection)
+            precondition(full.contains("k errors in t steps.") && full.contains("Compare x rather than a constant."),
+                         "Lost word boundaries in a multi-line selection: \(full)")
+            precondition(full.contains("kernels and text.") && full.contains("k-fold trials with keys and trends."),
+                         "A font change without extra spacing must not split words: \(full)")
+        }
+    }
+
+    private static func makeVariableFixture(gap: Int) -> PDFDocument {
+        // Use explicit TJ offsets so PDFKit sees a visual gap without a space character.
+        let content = """
+        BT
+        60 700 Td /I 10 Tf (k) Tj /R 10 Tf [-\(gap) (errors in)] TJ
+        /I 10 Tf [-250 (t)] TJ /R 10 Tf [-\(gap) (steps.)] TJ
+        0 -12 Td /R 10 Tf (Compare) Tj /I 10 Tf [-250 (x)] TJ /R 10 Tf [-\(gap) (rather than a constant.)] TJ
+        0 -12 Td /I 10 Tf (k) Tj /R 10 Tf (ernels and text.) Tj
+        0 -12 Td /I 10 Tf (k) Tj /R 10 Tf (-fold trials with keys and trends.) Tj
+        ET
+        """
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /I 4 0 R /R 5 0 R >> >> /Contents 6 0 R >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Italic >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>",
+            "<< /Length \(content.utf8.count) >>\nstream\n\(content)\nendstream"
+        ]
+        var pdf = "%PDF-1.4\n"
+        var xref = "xref\n0 \(objects.count + 1)\n0000000000 65535 f \n"
+        for (i, object) in objects.enumerated() {
+            xref += String(format: "%010d 00000 n \n", pdf.utf8.count)
+            pdf += "\(i + 1) 0 obj\n\(object)\nendobj\n"
+        }
+        pdf += "\(xref)trailer\n<< /Size \(objects.count + 1) /Root 1 0 R >>\nstartxref\n\(pdf.utf8.count)\n%%EOF\n"
+        return PDFDocument(data: Data(pdf.utf8))!
     }
 
     private static func makeFixture() -> PDFDocument {

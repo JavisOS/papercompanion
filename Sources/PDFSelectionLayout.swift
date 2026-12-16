@@ -34,7 +34,8 @@ struct PDFSelectionLayout {
         }
         if lines.count == 1, let line = lines.first, line.hasProse, !line.touchesNumber,
            PageLayout.margin(for: line, within: line.page.bounds(for: .cropBox)) == nil {
-            blocks = [.prose(normalizeSelection(line.textWithScripts()))]
+            let spacing = PDFWordSpacing(page: line.page)
+            blocks = [.prose(normalizeSelection(spacing.insertingSpaces(in: line.textWithScripts())))]
             return
         }
 
@@ -536,6 +537,8 @@ struct PDFSelectionLayout {
         let paragraphGap = max(height * 1.5, min(typicalPitch, pitchCeiling) * 1.35)
         // PDFKit can return the terms above and below a fraction as separate lines.
         let math = formulaIndices(in: lines, height: height)
+        guard let page = lines.first?.page else { return }
+        let spacing = PDFWordSpacing(page: page)
 
         var proseLines: [String] = []
         func flushProse() {
@@ -568,7 +571,7 @@ struct PDFSelectionLayout {
                    startsParagraph(line, after: lines[index - 1], height: height, gap: paragraphGap) {
                     flushProse()
                 }
-                proseLines.append(line.textWithScripts())
+                proseLines.append(spacing.insertingSpaces(in: line.textWithScripts()))
                 index += 1
             }
         }

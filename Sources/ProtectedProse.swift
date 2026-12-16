@@ -102,7 +102,20 @@ struct ProtectedProse {
                 .map(String.init)
                 .joined()
             guard let index = Int(digits), formulas.indices.contains(index), used.insert(index).inserted else { return nil }
-            result.replaceCharacters(in: match.range, with: formulas[index])
+            var literal = formulas[index]
+            if let span = Range(match.range, in: translation) {
+                let scalars = translation.unicodeScalars
+                if scalars[..<span.lowerBound].last?.properties.isIdeographic == true { literal = " " + literal }
+                if scalars[span.upperBound...].first?.properties.isIdeographic == true { literal += " " }
+            }
+            result.replaceCharacters(in: match.range, with: literal)
+        }
+        // Local translation can add a stray "[" before a reordered initial
+        // placeholder. Never remove a bracket from a real interval or citation.
+        if matches.first?.range.location == 1, let leading = translation.first, "[［".contains(leading),
+           !source.contains(where: { "[［".contains($0) }),
+           !result.substring(from: 1).contains(where: { "[]［］".contains($0) }) {
+            result.deleteCharacters(in: NSRange(location: 0, length: 1))
         }
         return displayParagraph(result as String)
     }
