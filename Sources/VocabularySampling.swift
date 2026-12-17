@@ -5,6 +5,7 @@ import PDFKit
 /// Paragraphs are the visible unit of progress. Sentence fingerprints let a long
 /// paragraph span requests and keep unchanged prose covered when a draft reflows.
 struct VocabularyIndex {
+    static let pieceLimit = 1_200
     struct Batch {
         var pages: [Int: String] = [:]
         var sourceIDs: [String] = []
@@ -95,7 +96,8 @@ struct VocabularyIndex {
         return VocabularyIndex(paragraphs: paragraphs, skippedPages: skipped, legacy: oldIDs)
     }
 
-    func progress(covered: Set<String>, truncated: [[String]], includeLegacy: Bool) -> Progress {
+    func progress(covered: Set<String>, truncated: [[String]], includeLegacy: Bool,
+                  characterLimit: Int = VocabularyExtraction.characterLimit) -> Progress {
         let done = includeLegacy ? covered.union(legacy) : covered
         var completed = 0
         // Keep incomplete requests behind unvisited passages. Each manual retry
@@ -114,12 +116,15 @@ struct VocabularyIndex {
                 hasNew = paragraph.pieces.contains { !done.contains($0.id) && retries[$0.id] == nil }
             }
         }
-        let batch = completed == paragraphs.count ? nil : nextBatch(done: done, retries: retries, retry: !hasNew)
+        // A batch must always be able to hold at least one complete sentence fragment.
+        let budget = min(VocabularyExtraction.characterLimit, max(Self.pieceLimit, characterLimit))
+        let batch = completed == paragraphs.count ? nil :
+            nextBatch(done: done, retries: retries, retry: !hasNew, budget: budget)
         return Progress(completed: completed, total: paragraphs.count, skippedPages: skippedPages,
                         next: batch, restoredLegacy: includeLegacy && !legacy.isEmpty)
     }
 
-    private func nextBatch(done: Set<String>, retries: [String: Int], retry: Bool) -> Batch {
+    private func nextBatch(done: Set<String>, retries: [String: Int], retry: Bool, budget: Int) -> Batch {
         var batch = Batch(retry: retry)
         var included = Set<String>()
         var limit = Int.max
@@ -134,13 +139,13 @@ struct VocabularyIndex {
             // Prefer intact paragraphs, splitting only a paragraph that would
             // not fit even in an empty request, or a previously truncated reply.
             let size = pieces.reduce(0) { $0 + $1.text.count + 1 } - (batch.pages[page] == nil ? 1 : 0)
-            if !batch.sourceIDs.isEmpty, batch.characterCount + size > VocabularyExtraction.characterLimit { break }
+            if !batch.sourceIDs.isEmpty, batch.characterCount + size > budget { break }
             for piece in pieces {
                 if let smaller = retries[piece.id] { limit = min(limit, smaller) }
                 let separator = batch.pages[page] == nil ? "" : "\n"
                 let length = separator.count + piece.text.count
                 guard batch.sourceIDs.count < limit,
-                      batch.characterCount + length <= VocabularyExtraction.characterLimit else { return batch }
+                      batch.characterCount + length <= budget else { return batch }
                 batch.pages[page, default: ""] += separator + piece.text
                 batch.characterCount += length
                 batch.sourceIDs.append(piece.id)
@@ -168,8 +173,8 @@ struct VocabularyIndex {
     private static func splitLongSentence(_ text: String) -> [String] {
         var rest = text[...]
         var output: [String] = []
-        while rest.count > 1_200 {
-            let prefix = rest.prefix(1_200)
+        while rest.count > pieceLimit {
+            let prefix = rest.prefix(pieceLimit)
             let end = prefix.lastIndex(of: " ") ?? prefix.endIndex
             output.append(String(rest[..<end]))
             rest = rest[end...].drop(while: \.isWhitespace)

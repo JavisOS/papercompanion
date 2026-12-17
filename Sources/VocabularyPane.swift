@@ -124,7 +124,7 @@ struct VocabularyPane: View {
                     VStack(alignment: .leading, spacing: 6) { actions }
                 }
             }
-            Text("点击识别才调用翻译 API，每次一次。正文每轮最多 12,000 字符，附带相关历史英文词条。单查选区不计入正文进度。")
+            Text("每次点击识别只调用一次翻译 API。识别正文会附带相关历史词条，单查选区不计入正文进度。")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -165,6 +165,16 @@ struct VocabularyPane: View {
                         Label("可识别的正文已全部处理，不会重复发送。", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
                     } else if let next = progress.next {
+                        Picker("每批上限", selection: Binding(
+                            get: { discovery.batchLimit }, set: { discovery.setBatchLimit($0) }
+                        )) {
+                            ForEach(VocabularyDiscovery.batchLimits, id: \.self) { limit in
+                                Text("\(limit) 字符").tag(limit)
+                            }
+                        }
+                        .pickerStyle(.menu).controlSize(.small).fixedSize()
+                        .disabled(discovery.busy || discovery.needsSave)
+                        .help("只调整本篇论文的正文批次。接口较慢时可选小一些。调整上限不会调用 API，也不影响选区。")
                         let prefix = discovery.busy ? "本批正文" : (next.retry ? "待重试" : "下一批")
                         Text("\(prefix) · \(pageLabel(next.pages.keys.sorted())) · \(next.characterCount) 字符")
                             .foregroundStyle(.secondary)

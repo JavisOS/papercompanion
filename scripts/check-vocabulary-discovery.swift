@@ -17,6 +17,7 @@ private final class DiscoveryFixture: URLProtocol {
     override func startLoading() {
         let url = request.url!
         precondition(url.host == "discovery.example.test" && request.httpMethod == "POST")
+        precondition(request.timeoutInterval == 180)
         let payload = try! JSONSerialization.jsonObject(with: body()) as! [String: Any]
         let messages = payload["messages"] as! [[String: String]]
         precondition(messages.count == 2 && messages.last?["role"] == "user")
@@ -35,6 +36,18 @@ private final class DiscoveryFixture: URLProtocol {
         case 4, 5, 6: return
         case 7, 10: output = #"[{"term":"replicate","meaning":"复现","page":1}]"#
         case 9: output = #"[{"term":"researchers","meaning":"研究者","page":1},{"term":"replicate""#
+        case 11, 13:
+            client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+            return
+        case 12: output = "[]"
+        case 14, 15:
+            client?.urlProtocol(self, didFailWithError: URLError(number == 14 ? .notConnectedToInternet : .networkConnectionLost))
+            return
+        case 16, 17:
+            let response = HTTPURLResponse(url: url, statusCode: number == 16 ? 413 : 504, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+            return
         default: preconditionFailure("Unexpected API request")
         }
         let choice: [String: Any] = ["message": ["content": output], "finish_reason": number == 9 ? "length" : "stop"]
@@ -219,6 +232,61 @@ struct CheckVocabularyDiscovery {
         precondition(credentialReads == reads && DiscoveryFixture.pages.count == 10 && discovery.rounds.isEmpty)
         discovery.open(nil)
         precondition(discovery.terms.isEmpty && discovery.progress == nil && DiscoveryFixture.pages.count == 10)
+
+        // A timeout can change the preview of the next batch, never submit it automatically.
+        let dense = makePDF((1...9).map { page in
+            (1...30).map { row in
+                "The experiment on page \(page) explores a different application in condition \(row)."
+            }.joined(separator: "\n")
+        })
+        view.document = dense
+        discovery.open(dense)
+        discovery.attach(view)
+        await discovery.prepareIndex()
+        let original = discovery.progress!.next!
+        precondition(discovery.batchLimit == 12_000 && (9_500...12_000).contains(original.characterCount))
+        func expectFailure(_ reason: String, limit: Int, selection: Bool = false) async throws {
+            let count = DiscoveryFixture.pages.count
+            let before = discovery.progress!.completed
+            let rounds = discovery.rounds.map(\.id)
+            discovery.identify(selectionOnly: selection)
+            try await wait { !discovery.busy }
+            precondition(discovery.errorMessage?.contains(reason) == true && discovery.batchLimit == limit)
+            precondition(discovery.progress?.completed == before && discovery.rounds.map(\.id) == rounds)
+            precondition(DiscoveryFixture.pages.count == count + 1)
+        }
+        try await expectFailure("超时", limit: 6_000)
+        precondition(DiscoveryFixture.pages[10] == original.pages && discovery.rounds.isEmpty)
+        precondition((3_001...6_000).contains(discovery.progress!.next!.characterCount))
+        discovery.setBatchLimit(3_000)
+        let smaller = discovery.progress!.next!
+        precondition((1_201...3_000).contains(smaller.characterCount) && original.sourceIDs.starts(with: smaller.sourceIDs))
+        precondition(credentialReads == reads + 1 && DiscoveryFixture.pages.count == 11)
+
+        // A manual retry covers only the sentences actually sent, including a valid empty reply.
+        discovery.identify(selectionOnly: false)
+        try await wait { !discovery.busy }
+        precondition(DiscoveryFixture.pages.count == 12 && DiscoveryFixture.pages[11] == smaller.pages)
+        precondition(discovery.rounds.count == 1 && discovery.rounds.first?.sourceIDs == smaller.sourceIDs)
+        precondition(discovery.progress!.completed > 0 && !discovery.progress!.isComplete)
+        discovery.setBatchLimit(12_000)
+        precondition(discovery.progress!.next!.sourceIDs.starts(with: original.sourceIDs.dropFirst(smaller.sourceIDs.count)))
+
+        let selection = PDFSelection(document: dense)
+        for index in 0..<4 {
+            let page = dense.page(at: index)!
+            selection.add(page.selection(for: page.bounds(for: .cropBox))!)
+        }
+        view.currentSelection = selection
+        discovery.selectionChanged(in: view)
+        try await expectFailure("超时", limit: 12_000, selection: true)
+        precondition(DiscoveryFixture.pages[12].values.reduce(0) { $0 + $1.count } > 6_000)
+        try await expectFailure("网络不可用", limit: 12_000)
+        try await expectFailure("中断", limit: 6_000)
+        try await expectFailure("HTTP 413", limit: 3_000)
+        try await expectFailure("HTTP 504", limit: 1_200)
+        discovery.open(paper)
+        precondition(discovery.batchLimit == 12_000 && DiscoveryFixture.pages.count == 17)
         print("Vocabulary discovery checks passed.")
     }
 
@@ -236,11 +304,13 @@ struct CheckVocabularyDiscovery {
         var bounds = CGRect(x: 0, y: 0, width: 612, height: 792)
         let context = CGContext(consumer: consumer, mediaBox: &bounds, nil)!
         let font = CTFontCreateWithName("TimesNewRomanPSMT" as CFString, 12, nil)
-        for line in lines {
+        for page in lines {
             context.beginPDFPage(nil)
-            context.textPosition = CGPoint(x: 60, y: 630)
-            let attributed = CFAttributedStringCreate(nil, line as CFString, [kCTFontAttributeName: font] as CFDictionary)!
-            CTLineDraw(CTLineCreateWithAttributedString(attributed), context)
+            for (row, line) in page.components(separatedBy: "\n").enumerated() {
+                context.textPosition = CGPoint(x: 60, y: 630 - row * 18)
+                let attributed = CFAttributedStringCreate(nil, line as CFString, [kCTFontAttributeName: font] as CFDictionary)!
+                CTLineDraw(CTLineCreateWithAttributedString(attributed), context)
+            }
             context.endPDFPage()
         }
         context.closePDF()

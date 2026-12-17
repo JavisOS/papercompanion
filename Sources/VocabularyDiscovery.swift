@@ -19,6 +19,8 @@ final class VocabularyDiscovery: ObservableObject {
     private var pending: [VocabularyScope: (VocabularyHistory, [VocabularyRound])] = [:]
     @Published private(set) var documentID = UUID()
     @Published private(set) var progress: VocabularyIndex.Progress?
+    static let batchLimits = [VocabularyExtraction.characterLimit, 6_000, 3_000, VocabularyIndex.pieceLimit]
+    @Published private(set) var batchLimit = VocabularyExtraction.characterLimit
     @Published private(set) var scannedPages = 0
     private var index: VocabularyIndex?
     private var indexing: Task<Void, Never>?
@@ -46,6 +48,9 @@ final class VocabularyDiscovery: ObservableObject {
     func open(_ newDocument: PDFDocument?, scope: VocabularyScope? = nil) {
         guard document !== newDocument || newDocument == nil || self.scope != scope else { return }
         cancel()
+        if scope == nil || self.scope != scope || newDocument == nil {
+            batchLimit = VocabularyExtraction.characterLimit
+        }
         document = newDocument
         hasSelection = false
         invalidateIndex()
@@ -139,6 +144,13 @@ final class VocabularyDiscovery: ObservableObject {
         await task.value
     }
 
+    func setBatchLimit(_ limit: Int) {
+        guard !busy, !needsSave, !historyUnavailable, Self.batchLimits.contains(limit),
+              batchLimit != limit, progress?.next != nil else { return }
+        batchLimit = limit
+        updateProgress()
+    }
+
     private func updateProgress() {
         guard let index else { return }
         var covered = Set<String>()
@@ -148,7 +160,8 @@ final class VocabularyDiscovery: ObservableObject {
             if round.truncated { truncated.append(ids) }
             else { covered.formUnion(ids) }
         }
-        progress = index.progress(covered: covered, truncated: truncated, includeLegacy: hasLegacyRounds)
+        progress = index.progress(covered: covered, truncated: truncated, includeLegacy: hasLegacyRounds,
+                                  characterLimit: batchLimit)
     }
 
     func saveHistory() {
@@ -242,11 +255,24 @@ final class VocabularyDiscovery: ObservableObject {
                 display(rounds + [item])
                 saveHistory()
             } catch {
-                guard !Task.isCancelled, self?.document === document else { return }
-                if let usage = (error as? ExplanationAPIFailure)?.usage {
-                    self?.errorMessage = error.localizedDescription + "\n本次请求 · " + ExplanationTokenUsage.summary(usage)
+                guard !Task.isCancelled, let self, self.document === document else { return }
+                if let failure = error as? PaperAPI.BatchFailure {
+                    // Only re-plan locally. A timed-out request may already have been billed.
+                    let advice: String
+                    if let batch, let smaller = Self.batchLimits.first(where: { $0 < batch.characterCount }) {
+                        batchLimit = smaller
+                        updateProgress()
+                        advice = "已缩小下一批，点击识别按钮再试。"
+                    } else if selectionOnly {
+                        advice = "可以选短一点再试。"
+                    } else {
+                        advice = "可稍后重试，或选一小段查词。"
+                    }
+                    errorMessage = failure.localizedDescription + advice + "\n进度未变，未自动重试。服务商可能已计费。"
+                } else if let usage = (error as? ExplanationAPIFailure)?.usage {
+                    errorMessage = error.localizedDescription + "\n本次请求 · " + ExplanationTokenUsage.summary(usage)
                 } else {
-                    self?.errorMessage = error.localizedDescription
+                    errorMessage = error.localizedDescription
                 }
             }
             self?.busy = false
