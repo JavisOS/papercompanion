@@ -145,7 +145,7 @@ struct WritingDraftPane: View {
                 Text("中文原意").fontWeight(.semibold)
                 markerMenu(english: false)
                 Spacer()
-                PaperGlassPicker(label: "中译英方式", choices: TranslationMode.allCases,
+                PaperGlassPicker(label: "写作翻译方式", choices: TranslationMode.allCases,
                                  selection: $mode, title: \.title, compact: true)
                     .frame(width: 103)
                 if draft.request != nil {

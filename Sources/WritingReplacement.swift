@@ -153,7 +153,7 @@ struct WritingEditError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-struct SourceCursor: Equatable {
+struct SourceCursor: Equatable, Codable {
     let line: Int
     let column: Int
 
@@ -185,7 +185,7 @@ struct SourceCursor: Equatable {
         }
         var contentsEnd = start
         text.getLineStart(nil, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: start, length: 0))
-        let offset = min(start + max(column - 1, 0), contentsEnd)
+        let offset = start + min(max(1, column) - 1, contentsEnd - start)
         return NSRange(location: offset, length: 0)
     }
 }

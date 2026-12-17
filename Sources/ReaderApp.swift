@@ -22,8 +22,11 @@ struct PaperCompanionApp: App {
             ReaderRoot(openWriting: openWriting)
                 .environmentObject(model)
                 .frame(minWidth: 780, minHeight: 530)
-                .onAppear { lifecycle.writing = writing }
+                .onAppear {
+                    lifecycle.start(reader: model, writing: writing) { openWindow(id: "writing") }
+                }
                 .onOpenURL { url in
+                    lifecycle.explicitOpen = true
                     if url.pathExtension.lowercased() == "tex" {
                         openWindow(id: "writing")
                         writing.openProject(url)
@@ -33,9 +36,14 @@ struct PaperCompanionApp: App {
                 }
         }
         .defaultSize(width: 1320, height: 840)
+        .defaultLaunchBehavior(.presented)
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(after: .appInfo) {
+                Toggle("启动时恢复上次阅读和写作", isOn: Binding(
+                    get: { lifecycle.enabled }, set: { lifecycle.enabled = $0 }
+                ))
+                Divider()
                 if updates.isConfigured {
                     Button("检查更新…", action: updates.check).disabled(!updates.canCheck)
                     Toggle("自动检查更新", isOn: Binding(
@@ -78,11 +86,20 @@ struct PaperCompanionApp: App {
         }
 
         Window("写作工作区", id: "writing") {
-            WritingWorkspaceView(model: writing, translation: model.writingTranslation, book: model.vocabularyBook, setup: latex)
+            WritingWorkspaceView(model: writing, viewport: lifecycle.viewport, translation: model.writingTranslation,
+                                 book: model.vocabularyBook, setup: latex)
                 .frame(minWidth: 930, minHeight: 510)
-                .onAppear { lifecycle.writing = writing }
+                .background { WritingWindowReference(lifecycle: lifecycle) }
+                .onAppear {
+                    lifecycle.writing = writing
+                    if lifecycle.returnToReader {
+                        lifecycle.returnToReader = false
+                        DispatchQueue.main.async { openWindow(id: "reader") }
+                    }
+                }
         }
         .defaultSize(width: 1350, height: 850)
+        .restorationBehavior(.disabled)
         .windowResizability(.contentMinSize)
 
         Window("单词本", id: "vocabulary") {
@@ -100,6 +117,7 @@ struct PaperCompanionApp: App {
     }
 
     private func openWriting(_ pdf: URL?) {
+        if pdf == nil { lifecycle.resumeProject() }
         openWindow(id: "writing")
         guard let pdf else { return }
         let source = pdf.deletingPathExtension().appendingPathExtension("tex")
@@ -112,21 +130,103 @@ struct PaperCompanionApp: App {
 }
 
 @MainActor
-private final class PaperWorkspaceLifecycle: NSObject, NSApplicationDelegate {
+private final class PaperWorkspaceLifecycle: NSObject, NSApplicationDelegate, ObservableObject {
+    weak var reader: ReaderModel?
     weak var writing: WritingWorkspaceModel?
+    weak var writingWindow: NSWindow?
+    let viewport = WritingViewport()
+    private var started = false
+    private var ready = false
+    private var finishing = false
+    private var session = PaperSession()
+    var explicitOpen = false
+    var returnToReader = false
+    @Published var enabled = UserDefaults.standard.object(forKey: PaperSession.preference) as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(enabled, forKey: PaperSession.preference)
+            if !enabled {
+                session = PaperSession()
+                if let reader { try? session.save(to: reader.store) }
+            }
+        }
+    }
+
+    func start(reader: ReaderModel, writing: WritingWorkspaceModel, openWriting: @escaping () -> Void) {
+        guard !started else { return }
+        started = true
+        self.reader = reader
+        self.writing = writing
+        if enabled { session = PaperSession.load(from: reader.store) }
+        // Let Finder's open request take precedence over any previous documents.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            defer { ready = true }
+            guard enabled, !explicitOpen, reader.pendingImport == nil, writing.mainFile == nil else { return }
+            session.restoreReader(reader)
+            if session.writingOpen, resumeProject() {
+                returnToReader = !session.writingInFront && reader.current != nil
+                openWriting()
+            }
+        }
+    }
+
+    @discardableResult
+    func resumeProject() -> Bool {
+        guard enabled, let writing, writing.mainFile == nil, let project = session.project else { return false }
+        if project.restore(writing, views: viewport) { return true }
+        session.project = nil
+        reader?.notice = ReaderNotice(title: "未能恢复写作项目",
+                                      message: "上次的主文件不存在、已被替换或无法读取。请按 ⇧⌘O 重新选择项目。")
+        return false
+    }
+
+    private func saveSession() {
+        guard ready, enabled, !finishing, let reader, let writing else { return }
+        session.paperID = reader.current?.entryID
+        session.readerPanel = reader.panel.rawValue
+        session.showsPanel = reader.showPanel
+        if writing.mainFile != nil { session.project = PaperSession.Project(writing, views: viewport) }
+        session.writingOpen = writing.mainFile != nil && (writingWindow?.isVisible == true || writingWindow?.isMiniaturized == true)
+        session.writingInFront = writingWindow?.isMainWindow == true
+        do { try session.save(to: reader.store) }
+        catch { NSLog("纸间无法保存上次打开的位置。") }
+    }
+
+    func applicationDidResignActive(_ notification: Notification) { saveSession() }
+
+    func applicationWillTerminate(_ notification: Notification) { saveSession() }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let writing else { return .terminateNow }
-        if !writing.hasUnsavedChanges || writing.saveNow() {
-            return .terminateNow
+        if writing.hasUnsavedChanges && !writing.saveNow() {
+            let alert = NSAlert()
+            alert.messageText = "还有尚未写入磁盘的 LaTeX 改动"
+            alert.informativeText = "可以返回写作工作区处理保存冲突，或退出并丢弃这些改动。"
+            alert.addButton(withTitle: "继续编辑")
+            alert.addButton(withTitle: "退出并丢弃")
+            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
         }
-        let alert = NSAlert()
-        alert.messageText = "还有尚未写入磁盘的 LaTeX 改动"
-        alert.informativeText = "可以返回写作工作区处理保存冲突，或退出并丢弃这些改动。"
-        alert.addButton(withTitle: "继续编辑")
-        alert.addButton(withTitle: "退出并丢弃")
-        return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+        saveSession()
+        finishing = true
+        return .terminateNow
     }
+}
+
+private struct WritingWindowReference: NSViewRepresentable {
+    let lifecycle: PaperWorkspaceLifecycle
+    final class Reference: NSView {
+        weak var lifecycle: PaperWorkspaceLifecycle?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { lifecycle?.writingWindow = window }
+        }
+    }
+    func makeNSView(context: Context) -> Reference {
+        let view = Reference()
+        view.lifecycle = lifecycle
+        return view
+    }
+    func updateNSView(_ view: Reference, context: Context) {}
 }
 
 private let accent = Color.blue

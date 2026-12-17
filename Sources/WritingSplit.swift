@@ -45,8 +45,8 @@ struct WritingSplit<Source: View, Draft: View>: View {
                                 let height = min(maximum, max(minimum, resting - value.translation.height))
                                 if height != resting { fraction = height / available }
                             })
-                        .help("上下拖动以调整源码和中译英面板的高度")
-                        .accessibilityLabel("中译英面板高度")
+                        .help("上下拖动以调整源码和写作面板的高度")
+                        .accessibilityLabel("写作面板高度")
                         .accessibilityValue("\(Int(active.rounded()))")
                         .accessibilityAdjustableAction { direction in
                             let step: CGFloat = direction == .increment ? 32 : -32

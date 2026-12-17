@@ -4,6 +4,12 @@ import Darwin
 import PDFKit
 import UniformTypeIdentifiers
 
+enum WritingPane: String, CaseIterable {
+    case source = "LaTeX", writing = "写作", translation = "翻译", vocabulary = "词汇"
+
+    var showsSource: Bool { self == .source || self == .writing }
+}
+
 @MainActor
 final class WritingWorkspaceModel: ObservableObject {
     struct SourceJump: Equatable {
@@ -23,6 +29,7 @@ final class WritingWorkspaceModel: ObservableObject {
     }
 
     @Published private(set) var projectFolder: URL?
+    @Published var pane = WritingPane.source
     @Published private(set) var projectTree: [WritingProjectItem] = []
     @Published private(set) var mainFile: URL?
     @Published private(set) var sourceFiles: [URL] = []
@@ -147,7 +154,7 @@ final class WritingWorkspaceModel: ObservableObject {
     }
 
     @discardableResult
-    func openMainFile(_ url: URL, in directory: URL) -> Bool {
+    func openMainFile(_ url: URL, in directory: URL, restoringEngine: LatexEngine? = nil) -> Bool {
         let file = url.standardizedFileURL.resolvingSymlinksInPath()
         let folder = directory.standardizedFileURL.resolvingSymlinksInPath()
         guard Self.canBeMainFile(file, in: folder) else {
@@ -190,8 +197,9 @@ final class WritingWorkspaceModel: ObservableObject {
             pdfJump = nil
             buildLog = ""
             errorMessage = nil
-            engine = Self.preferredEngine(for: buffer.text)
+            engine = restoringEngine ?? Self.preferredEngine(for: buffer.text)
             if changedProject {
+                pane = .source
                 scheduledHistory?.cancel()
                 scheduledHistory = nil
                 historyVersions = []

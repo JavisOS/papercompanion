@@ -2,7 +2,7 @@ import AppKit
 import PDFKit
 
 /// Only follow PDF selections when the source editor is visible. A plain click
-/// expands to a sentence exclusively in 中译英; other tabs keep PDFKit's gestures.
+/// expands to a sentence exclusively in 写作; other tabs keep PDFKit's gestures.
 @MainActor
 final class WritingPDFLink {
     private weak var model: WritingWorkspaceModel?

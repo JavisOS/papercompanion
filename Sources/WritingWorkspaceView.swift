@@ -5,19 +5,14 @@ import Translation
 import UniformTypeIdentifiers
 
 struct WritingWorkspaceView: View {
-    private enum Pane: String, CaseIterable {
-        case source = "LaTeX", writing = "中译英", translation = "翻译", vocabulary = "词汇"
-
-        var showsSource: Bool { self == .source || self == .writing }
-    }
-
     @ObservedObject var model: WritingWorkspaceModel
+    let viewport: WritingViewport
     @ObservedObject var translation: PDFSelectionTranslator
     let book: VocabularyBook
     @ObservedObject var setup: LatexInstaller
     @ViewState private var showSetup = false
     @AppStorage("writingShowsBuildFiles") private var showBuildFiles = false
-    @ViewState private var pane = Pane.source
+    private var pane: WritingPane { model.pane }
     @ViewState private var expandedFolders: Set<URL> = []
     @ViewState private var settingsVisible = false
     @ViewState private var historyVisible = false
@@ -124,10 +119,9 @@ struct WritingWorkspaceView: View {
                 if NSApp.isActive { checkInstallation() }
             }
         }
-        .onChange(of: model.projectFolder) { _, _ in
+        .onChange(of: model.projectFolder, initial: true) { _, _ in
             expandedFolders = []
             revealSelectedFile()
-            pane = .source
             showLog = false
         }
         .onChange(of: model.document, initial: true) { _, document in
@@ -136,10 +130,11 @@ struct WritingWorkspaceView: View {
         }
         .onChange(of: model.mainFile) { _, _ in draft.clear() }
         .onChange(of: model.sourceJump) { _, jump in
-            if let jump, !jump.followsPDFSelection, pane != .writing { pane = .source }
+            if let jump, !jump.followsPDFSelection, pane != .writing { model.pane = .source }
         }
         .onChange(of: model.selectedFile) { _, _ in revealSelectedFile() }
         .onDisappear {
+            viewport.capture()
             draft.clear()
             model.clearWritingTarget()
             translation.resetSelection()
@@ -177,7 +172,7 @@ struct WritingWorkspaceView: View {
                     Divider()
                     ZStack {
                         if model.document != nil {
-                            WritingPDFCanvas(model: model, translator: translation, translatesSelection: pane == .translation,
+                            WritingPDFCanvas(model: model, viewport: viewport, translator: translation, translatesSelection: pane == .translation,
                                              followsSelection: pane.showsSource, selectsSentences: pane == .writing)
                         } else if setup.requiresCompiler || setup.busy {
                             GeometryReader { proxy in
@@ -202,7 +197,7 @@ struct WritingWorkspaceView: View {
 
                 VStack(spacing: 0) {
                     paneHeader {
-                        PaperGlassPicker(label: "右侧面板", choices: Pane.allCases, selection: $pane, title: \.rawValue)
+                        PaperGlassPicker(label: "右侧面板", choices: WritingPane.allCases, selection: $model.pane, title: \.rawValue)
                             .frame(maxWidth: 276)
                         Spacer(minLength: 0)
                         if pane != .source {
@@ -318,7 +313,7 @@ struct WritingWorkspaceView: View {
                         expandedFolders: $expandedFolders,
                         open: { file in
                             model.selectSource(file)
-                            if model.selectedFile == file && pane != .writing { pane = .source }
+                            if model.selectedFile == file && pane != .writing { model.pane = .source }
                         },
                         setMain: { file in model.setMainFile(file) }
                     )
@@ -378,6 +373,7 @@ struct WritingWorkspaceView: View {
                 }
                 Divider()
                 LatexSourceEditor(
+                    viewport: viewport,
                     file: file,
                     text: model.sourceText,
                     jump: model.sourceJump,
@@ -546,6 +542,7 @@ private final class ControlClickMonitor {
 
 private struct WritingPDFCanvas: NSViewRepresentable {
     @ObservedObject var model: WritingWorkspaceModel
+    let viewport: WritingViewport
     let translator: PDFSelectionTranslator
     let translatesSelection: Bool
     let followsSelection: Bool
@@ -568,7 +565,7 @@ private struct WritingPDFCanvas: NSViewRepresentable {
 
     func updateNSView(_ view: PDFView, context: Context) {
         let document = model.document
-        context.coordinator.replaceDocument(document, in: view)
+        context.coordinator.replaceDocument(document, in: view, viewport: viewport)
         context.coordinator.configureTranslation(translatesSelection, in: view)
         context.coordinator.passage.configure(follow: followsSelection, sentences: selectsSentences, view: view)
         if let jump = model.pdfJump {
@@ -639,11 +636,12 @@ private struct WritingPDFCanvas: NSViewRepresentable {
             translator?.changeSelection(view.currentSelection)
         }
 
-        func replaceDocument(_ document: PDFDocument?, in view: PDFView) {
-            guard view.document !== document else { return }
-            let position = view.documentView?.enclosingScrollView.flatMap { ReadingPosition(from: view, scrollView: $0) }
+        func replaceDocument(_ document: PDFDocument?, in view: PDFView, viewport: WritingViewport) {
+            guard view.document !== document, let file = model?.mainFile else { return }
+            let position = viewport.preview(for: file)
             view.document = document
             view.highlightedSelections = nil
+            viewport.attachPDF(view, file: file)
             guard let document, let position else {
                 view.autoScales = true
                 return
@@ -691,6 +689,7 @@ private struct WritingPDFCanvas: NSViewRepresentable {
 }
 
 private struct LatexSourceEditor: NSViewRepresentable {
+    let viewport: WritingViewport
     let file: URL
     let text: String
     let jump: WritingWorkspaceModel.SourceJump?
@@ -763,6 +762,7 @@ private struct LatexSourceEditor: NSViewRepresentable {
             // underneath the vocabulary and translation panels. Keep the text
             // storage, selection and undo manager mounted, but hide the native view.
             if editor.isHidden == parent.isActive {
+                if !parent.isActive { parent.viewport.capture() }
                 editor.isHidden = !parent.isActive
                 editor.window?.invalidateCursorRects(for: editor)
             }
@@ -774,12 +774,26 @@ private struct LatexSourceEditor: NSViewRepresentable {
             applyingUpdate = true
             defer { applyingUpdate = false }
             if activeFile != parent.file || editor.string != parent.text {
+                let saved = activeFile == nil ? parent.viewport.position(for: parent.file) : nil
                 activeFile = parent.file
+                parent.viewport.attachEditor(editor, file: parent.file)
                 editor.undoManager?.removeAllActions(withTarget: editor)
                 editor.string = parent.text
                 editor.setSelectedRange(NSRange(location: 0, length: 0))
                 editor.scrollRangeToVisible(NSRange(location: 0, length: 0))
                 reportCursor(editor, at: 0)
+                if let saved, parent.jump == nil {
+                    let file = parent.file
+                    DispatchQueue.main.async { [weak self, weak editor] in
+                        guard let self, let editor, activeFile == file, parent.jump == nil,
+                              !editor.hasMarkedText(), editor.string == parent.text else { return }
+                        applyingUpdate = true
+                        defer { applyingUpdate = false }
+                        editor.enclosingScrollView?.layoutSubtreeIfNeeded()
+                        saved.restore(in: editor)
+                        reportCursor(editor, at: editor.selectedRange().location)
+                    }
+                }
             }
             guard let jump = parent.jump, jump.file == activeFile, jump.id != lastJump else { return }
             lastJump = jump.id
