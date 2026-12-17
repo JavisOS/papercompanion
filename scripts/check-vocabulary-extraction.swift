@@ -24,7 +24,22 @@ private final class VocabularyFixture: URLProtocol {
         let output: [String: Any]
         let prompt = (payload["system"] as? String) ?? messages.first!["content"]!
         precondition(!prompt.contains("16 expressions") && !prompt.contains("16 items"))
-        if pages.count == 1, pages[9] != nil {
+        if pages.count == 1, let probe = pages[13] {
+            precondition(prompt.contains("transfer test") && !prompt.contains("at most ten words"))
+            if probe.contains("Reading") {
+                precondition(prompt.contains("new to papers") && prompt.contains("single words only"))
+            } else if probe.contains("Writing") {
+                precondition(prompt.contains("general English") && prompt.contains("only multiword expressions"))
+            } else {
+                precondition(prompt.contains("experienced researcher") && prompt.contains("without any quota"))
+                precondition(prompt.contains("idiom") && prompt.contains("full names") && prompt.contains("SINGLE words"))
+            }
+            if url.path.hasSuffix("/messages") {
+                output = ["content": [["type": "text", "text": "[]"]]]
+            } else {
+                output = ["choices": [["message": ["content": "[]"]]]]
+            }
+        } else if pages.count == 1, pages[9] != nil {
             let reply = "```json\n" + #"[{"term":"bias","meaning":"偏差 \"} ]\"","page":9},{"term":"phantom","meaning":"虚构","page":9},{"term":"mitigate","meaning":"缓"#
             if url.path.hasSuffix("/messages") {
                 output = ["stop_reason": "max_tokens", "content": [["type": "text", "text": reply]],
@@ -194,7 +209,56 @@ struct CheckVocabularyExtraction {
                                                      pages: [5: long + "robust " + long])
         precondition(clipped.first?.example.contains("robust") == true && clipped[0].example.count <= 400)
         precondition(VocabularyFixture.count == 10)
+        for (probe, criteria) in [
+            ("Reading", VocabularyCriteria(level: .foundation, focus: .wordsOnly)),
+            ("Writing", VocabularyCriteria(level: .academic, focus: .phrasesOnly)),
+            ("Balanced", VocabularyCriteria())
+        ] {
+            for provider in [APIProvider.relayOpenAI, .relayAnthropic] {
+                service.provider = provider
+                _ = try await VocabularyExtraction.discover(pages: [13: probe], configuration: service, key: "fixture",
+                                                           api: api, selection: false, excluding: [], criteria: criteria)
+            }
+        }
+        precondition(VocabularyFixture.count == 16)
+        try checkLearningCriteria()
         print("Vocabulary extraction checks passed.")
+    }
+
+    private static func checkLearningCriteria() throws {
+        let source = """
+            We rule out selection bias when analyzing resource sharing interfaces (RSI).
+            Changes in model size can exacerbate early errors. We discuss whether the effect is real.
+            The predicted duration of the next flight varies. Replacing n seats with beds costs extra.
+            PCA (principal component analysis) and latent variables can co-occur.
+            It is worth noting that prior work did not account for measurement error.
+            """
+        let terms = ["rule out", "selection bias", "resource sharing interfaces (FAKE)", "model size",
+                     "exacerbate", "early errors", "whether the effect is real", "predicted duration of the next flight",
+                     "replacing n seats with beds", "principal component analysis", "co-occur",
+                     "it is worth noting that", "model", "the"]
+        let items = terms.map { ["term": $0, "page": "1", "meaning": "测试含义", "use": "描述结果及其适用条件"] }
+        let text = String(decoding: try JSONSerialization.data(withJSONObject: items), as: UTF8.self)
+        let verified = try VocabularyExtraction.parse(text, pages: [1: source])
+        precondition(verified.count == terms.count)
+        let recommendations = VocabularyCriteria().curated(verified)
+        precondition(recommendations.map(\.displayTerm) == [
+            "rule out", "selection bias", "resource sharing interfaces (RSI)", "exacerbate",
+            "principal component analysis (PCA)", "co-occur", "it is worth noting that"
+        ])
+        precondition(recommendations[0].use != nil && recommendations[3].use == nil)
+        let onlyWords = VocabularyCriteria(focus: .wordsOnly).curated(verified)
+        precondition(onlyWords.map(\.term) == ["exacerbate", "co-occur"])
+        let onlyPhrases = VocabularyCriteria(focus: .phrasesOnly).curated(verified)
+        precondition(onlyPhrases == recommendations.filter { !$0.isSingleWord })
+        precondition(VocabularyCriteria().curated(onlyPhrases) == onlyPhrases)
+        precondition(VocabularyCriteria().curated(onlyWords) == onlyWords)
+        precondition(VocabularyCriteria(level: .foundation).curated(verified).contains { $0.term == "model size" })
+        precondition(VocabularyCriteria(level: .academic).curated(verified).contains { $0.term == "model" })
+        let notDefined = try VocabularyExtraction.parse(
+            #"[{"term":"incorrect expansion (XYZ)","meaning":"错误展开","page":1}]"#,
+            pages: [1: "An incorrect expansion (ABC) should be ignored."])
+        precondition(notDefined.first?.abbreviation == nil)
     }
 
     private static func makePDF() -> PDFDocument {

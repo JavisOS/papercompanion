@@ -36,6 +36,8 @@ struct VocabularyRound: Identifiable, Codable {
     // A nil sourceIDs field on a whole-paper request identifies an older sampling round.
     let sourceIDs: [String]?
     let sourcePages: [Int]?
+    var criteria: VocabularyCriteria?
+    var reselectedFrom: UUID?
 }
 
 /// Separate from Vocabulary.json: clearing a paper's suggestions never resets study progress.

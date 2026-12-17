@@ -148,8 +148,11 @@ struct VocabularyBookView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(entry.word.term).font(.system(size: 29, weight: .semibold, design: .serif))
+                        Text(entry.word.displayTerm).font(.system(size: 29, weight: .semibold, design: .serif))
                         Text(entry.word.meaning).font(.title3)
+                        if let use = entry.word.use {
+                            Label(use, systemImage: "lightbulb").font(.callout).foregroundStyle(.secondary)
+                        }
                     }
                     VocabularyExample(entry: entry)
                     Divider()

@@ -8,7 +8,7 @@ common=(Sources/VocabularyBook.swift)
 for unit in book legacy extraction sampling discovery history; do
     case "$unit" in
         legacy) common+=(Sources/VocabularyLegacy.swift) ;;
-        extraction) common+=(Sources/{VocabularyExtraction,VocabularySampling,PDFSelectionLayout,PDFWordSpacing,PaperAPI,ExplanationWebAPI,ExplanationData,PaperData,ReadingPosition}.swift) ;;
+        extraction) common+=(Sources/{VocabularyCriteria,VocabularyExtraction,VocabularySampling,PDFSelectionLayout,PDFWordSpacing,PaperAPI,ExplanationWebAPI,ExplanationData,PaperData,ReadingPosition}.swift) ;;
         discovery) common+=(Sources/{VocabularyDiscovery,VocabularyHistory}.swift) ;;
     esac
     xcrun swiftc -module-cache-path "$scratch/modules" -o "$scratch/$unit" \

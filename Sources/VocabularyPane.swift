@@ -20,6 +20,19 @@ struct VocabularyPane: View {
     @ViewState private var lastAddition: VocabularyEntry?
     @ViewState private var section = Section.latest
     @ViewState private var clearing: UUID?
+    @AppStorage("vocabularyLearningLevel") private var level: VocabularyLevel = .research
+    @AppStorage("vocabularyLearningFocus") private var focus: VocabularyFocus = .balanced
+    @ViewState private var showOriginal = false
+    @ViewState private var replay: Replay?
+
+    private var criteria: VocabularyCriteria { VocabularyCriteria(level: level, focus: focus) }
+    private struct Replay {
+        let roundID: UUID
+        let documentID: UUID
+        let criteria: VocabularyCriteria
+        let count: Int
+        let pages: String
+    }
 
     private enum Section: Hashable {
         case latest, all, past(UUID)
@@ -72,9 +85,22 @@ struct VocabularyPane: View {
         }
         .onChange(of: discovery.resultID, initial: true) { _, _ in
             section = .latest
+            showOriginal = false
             newOnly = discovery.rounds.last?.selection != true
             lastAddition = nil
             clearing = nil
+            replay = nil
+        }
+        .onChange(of: criteria) { _, _ in showOriginal = false }
+        .alert("按当前设置重新选词？", isPresented: Binding(
+            get: { replay != nil }, set: { if !$0 { replay = nil } }
+        ), presenting: replay) { item in
+            Button("重新选词") {
+                discovery.reselect(roundID: item.roundID, documentID: item.documentID, criteria: item.criteria)
+            }
+            Button("取消", role: .cancel) {}
+        } message: { item in
+            Text("\(item.criteria.title)\n将把原批次（\(item.pages)，\(item.count) 字符）完整发给翻译 API，另计一次用量，不受当前每批上限影响。结果另存一轮，保留原记录和正文进度。")
         }
         .alert("清除本文的词汇识别记录？", isPresented: Binding(
             get: { clearing != nil }, set: { if !$0 { clearing = nil } }
@@ -93,14 +119,32 @@ struct VocabularyPane: View {
             Image(systemName: "text.book.closed")
                 .font(.system(size: 27, weight: .light)).foregroundStyle(.tint)
             Text("从论文里学英语").font(.title3.weight(.semibold))
-            Text("找出值得积累的单词和写作搭配，结合原句理解用法。也可以在 PDF 里选中一个词或一段话，单独识别。")
+            Text("积累读其他论文也用得上的单词、惯用表达和领域术语。选中原文也可以单独查词。")
                 .foregroundStyle(.secondary).lineSpacing(3)
         }
         .padding(.top, 8)
     }
 
+    @ViewBuilder private var criteriaPickers: some View {
+        Picker("难度", selection: $level) {
+            ForEach(VocabularyLevel.allCases, id: \.self) { Text($0.title).tag($0) }
+        }
+        Picker("偏好", selection: $focus) {
+            ForEach(VocabularyFocus.allCases, id: \.self) { Text($0.title).tag($0) }
+        }
+    }
+
     private var controls: some View {
         VStack(alignment: .leading, spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { criteriaPickers }.fixedSize()
+                VStack(alignment: .leading, spacing: 6) { criteriaPickers }
+            }
+            .pickerStyle(.menu).controlSize(.small)
+            .disabled(discovery.busy)
+            .help("切换后先在本机筛选历史词条。下次识别正文或重新选词时才会发给 API。单独查选区不受限制。")
+            Text(level.detail).font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             if !discovery.historyUnavailable {
                 coverage
             }
@@ -124,7 +168,7 @@ struct VocabularyPane: View {
                     VStack(alignment: .leading, spacing: 6) { actions }
                 }
             }
-            Text("每次点击识别只调用一次翻译 API。识别正文会附带相关历史词条，单查选区不计入正文进度。")
+            Text("调整选项不调用 API。每次识别调用一次，单查选区不受筛选限制，也不计入正文进度。")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -207,7 +251,7 @@ struct VocabularyPane: View {
     @ViewBuilder private var actions: some View {
         if let next = discovery.progress?.next {
             let title = next.retry ? "重试未完成的正文" : (discovery.rounds.contains { !$0.selection } ? "继续发现新词" : "识别本文词汇")
-            Button(title) { discovery.identify(selectionOnly: false) }
+            Button(title) { discovery.identify(selectionOnly: false, criteria: criteria) }
                 .buttonStyle(.borderedProminent)
                 .help("只处理这一批正文，已完成的句子会跳过")
         }
@@ -222,17 +266,24 @@ struct VocabularyPane: View {
         case .latest: latest
         case .past(let id): discovery.rounds.first { $0.id == id }
         }
-        let words = current?.words ?? discovery.terms
-        let filterRepeats = section == .latest && !latest.selection
-        let pool = filterRepeats ? discovery.latestNovel : words
+        let original = current?.words ?? discovery.terms
+        let manual = current?.selection == true
+        let curated = manual ? original : criteria.curated(original)
+        let words = showOriginal ? original : curated
+        let filterRepeats = section == .latest && !latest.selection && latest.reselectedFrom == nil
+        let novel = Set(discovery.latestNovel.map { $0.term })
+        let pool = filterRepeats ? words.filter { novel.contains($0.term) } : words
         let known = Dictionary(uniqueKeysWithValues: book.entries.map { ($0.id, $0) })
         let fresh = pool.filter { known[VocabularyBook.key($0.term)] == nil }
-        let visible = newOnly ? fresh : words
+        let visible = newOnly && !showOriginal ? fresh : words
         return VStack(alignment: .leading, spacing: 11) {
             Divider()
             historyMenu
             if let current {
                 usageDetails(current)
+                if !manual && current.sourceIDs != nil {
+                    reselectButton(current)
+                }
             } else {
                 DisclosureGroup("查看各轮用量") {
                     LazyVStack(alignment: .leading, spacing: 10) {
@@ -247,13 +298,27 @@ struct VocabularyPane: View {
             if current?.truncated == true {
                 error("模型输出达到上限，仅保留已完整返回并通过核对的词条。")
             }
-            HStack {
-                Text("新词 \(fresh.count) / \(words.count)").font(.headline)
-                Spacer(minLength: 3)
-                Toggle("仅看新词", isOn: $newOnly)
-                    .toggleStyle(.checkbox).controlSize(.small)
+            if !manual && (curated.count < original.count || showOriginal) {
+                HStack {
+                    Text("本机筛选 \(curated.count) / \(original.count) 条").foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Button(showOriginal ? "返回精选" : "查看原始结果") {
+                        showOriginal.toggle()
+                    }.buttonStyle(.link)
+                }
+                .font(.caption)
             }
-            if filterRepeats && words.count > pool.count {
+            HStack {
+                let singles = visible.filter(\.isSingleWord).count
+                Text("单词 \(singles) · 短语 \(visible.count - singles)").font(.headline)
+                Spacer(minLength: 3)
+                if !showOriginal {
+                    Toggle("仅看新词", isOn: $newOnly)
+                        .toggleStyle(.checkbox).controlSize(.small)
+                        .vocabularyActionCursor()
+                }
+            }
+            if !showOriginal && newOnly && filterRepeats && words.count > pool.count {
                 Text("本轮有 \(words.count - pool.count) 条在本文出现过。取消「仅看新词」可查看。")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -271,7 +336,10 @@ struct VocabularyPane: View {
                 .font(.callout)
             }
             if visible.isEmpty {
-                if pool.isEmpty {
+                if words.isEmpty && !original.isEmpty {
+                    Text("没有符合当前条件的词条。可调整难度或偏好，或查看原始结果。")
+                        .foregroundStyle(.secondary)
+                } else if pool.isEmpty {
                     Text("本轮没有发现新词。可以回看本文全部词汇，或选一段感兴趣的英文单独识别。")
                         .foregroundStyle(.secondary)
                 } else {
@@ -287,9 +355,26 @@ struct VocabularyPane: View {
         }
     }
 
+    private func reselectButton(_ round: VocabularyRound) -> some View {
+        HStack(spacing: 6) {
+            Text(round.criteria?.title ?? "旧版选词").foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            Button("重新选词…", systemImage: "arrow.triangle.2.circlepath") {
+                if let batch = discovery.replayBatch(for: round) {
+                    replay = Replay(roundID: round.id, documentID: discovery.documentID, criteria: criteria,
+                                    count: batch.characterCount, pages: pageLabel(batch.pages.keys.sorted()))
+                }
+            }
+            .controlSize(.small)
+            .disabled(discovery.busy || discovery.needsSave || !configured || discovery.replayBatch(for: round) == nil)
+            .help("重新发送这轮原文，单独计费。找不到原文或正文有变化时不可用。")
+        }
+        .font(.caption)
+    }
+
     private func usageDetails(_ round: VocabularyRound, prefix: String = "") -> some View {
         let page = round.sourcePages.flatMap { $0.isEmpty ? nil : " · " + pageLabel($0) } ?? ""
-        let source = (round.selection ? "选区" : "正文") + page
+        let source = (round.selection ? "选区" : (round.reselectedFrom == nil ? "正文" : "重新选词")) + page
         return VStack(alignment: .leading, spacing: 3) {
             if let count = round.excludedTermCount {
                 let history = count == 0 ? "未附带历史词条" : "附带 \(count.formatted()) 个历史词条"
@@ -311,6 +396,7 @@ struct VocabularyPane: View {
             Picker("识别记录", selection: Binding(
                 get: { section }, set: { choice in
                     section = choice
+                    showOriginal = false
                     newOnly = choice == .latest && discovery.rounds.last?.selection != true
                     lastAddition = nil
                 }
@@ -338,13 +424,17 @@ struct VocabularyPane: View {
     private func card(_ word: VocabularyTerm, source: String, entry: VocabularyEntry?) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 5) {
-                Text(verbatim: word.term).font(.system(size: 16, weight: .semibold)).textSelection(.enabled)
+                Text(verbatim: word.displayTerm).font(.system(size: 16, weight: .semibold)).textSelection(.enabled)
                 Spacer(minLength: 0)
                 Button("第 \(word.page) 页") { discovery.reveal(word) }
                     .buttonStyle(.link).font(.caption).fixedSize()
                     .help("回到 PDF 查看原文")
             }
             Text(verbatim: word.meaning).textSelection(.enabled)
+            if let use = word.use {
+                Label(use, systemImage: "lightbulb")
+                    .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+            }
             if VocabularyBook.key(word.example) != VocabularyBook.key(word.term) {
                 Text(VocabularyExample.highlighted(word))
                     .font(.callout).foregroundStyle(.secondary).lineSpacing(2)
@@ -357,14 +447,17 @@ struct VocabularyPane: View {
                     Button(entry.mastered ? "重新学习" : "标为已掌握") {
                         book.setMastered(!entry.mastered, id: entry.id)
                     }
+                    .vocabularyActionCursor()
                 } else {
                     Button("加入单词本") { add(word, source: source, mastered: false) }
+                        .vocabularyActionCursor()
                     Spacer(minLength: 0)
                     Toggle("已掌握", isOn: Binding(
                         get: { false },
                         set: { if $0 { add(word, source: source, mastered: true) } }
                     ))
                     .toggleStyle(.checkbox)
+                    .vocabularyActionCursor()
                     .help("以后在其他论文里遇到这个表达，也会自动从新词中隐藏")
                 }
             }
@@ -386,4 +479,29 @@ struct VocabularyPane: View {
         Label(message, systemImage: "exclamationmark.circle")
             .font(.callout).foregroundStyle(.orange).textSelection(.enabled)
     }
+}
+
+private extension View {
+    func vocabularyActionCursor() -> some View {
+        textSelection(.disabled)
+            .contentShape(Rectangle())
+            .background { VocabularyCursorRegion().accessibilityHidden(true) }
+    }
+}
+
+// Let AppKit restore the cursor when the card scrolls away or disappears
+// after being marked as learned. Native controls keep their own click handling.
+private struct VocabularyCursorRegion: NSViewRepresentable {
+    final class Region: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func resetCursorRects() {
+            super.resetCursorRects()
+            // SwiftUI hosts can expose a visibleRect larger than this button.
+            let region = bounds.intersection(visibleRect)
+            if !region.isEmpty { addCursorRect(region, cursor: .pointingHand) }
+        }
+    }
+
+    func makeNSView(context: Context) -> Region { Region() }
+    func updateNSView(_ view: Region, context: Context) {}
 }

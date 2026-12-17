@@ -278,6 +278,7 @@ struct CheckVocabularyHistory {
         var archive = try JSONSerialization.jsonObject(with: Data(contentsOf: projectArchive)) as! [String: Any]
         var rounds = archive["rounds"] as! [[String: Any]]
         rounds[0]["usage"] = nil
+        rounds[0]["criteria"] = nil
         rounds[0]["excludedTermCount"] = nil
         rounds[0]["sourceIDs"] = nil
         rounds[0]["sourcePages"] = nil
@@ -312,6 +313,40 @@ struct CheckVocabularyHistory {
         precondition(keyReads == 11 && HistoryFixture.requests.count == 11)
         let after = try Data(contentsOf: projectArchive)
         precondition(after == damaged)
+
+        // A new profile can revisit a known batch without advancing, clearing, or
+        // overwriting the original scan. No request may leak into another revision.
+        let revisiting = launch()
+        let scope = VocabularyScope.project(folder.appendingPathComponent("new-draft.tex"))
+        revisiting.open(pdfA, scope: scope)
+        try await scan(revisiting, ["replication"])
+        let original = revisiting.rounds[0]
+        let oldDocument = revisiting.documentID
+        let pending = revisiting.progress?.next?.sourceIDs
+        let initialPages = HistoryFixture.excerpts.last!
+        let profile = VocabularyCriteria(level: .academic, focus: .wordsOnly)
+        precondition(revisiting.replayBatch(for: original)?.pages == initialPages)
+        HistoryFixture.respond(with: ["robustness"], usage: (180, 30))
+        revisiting.reselect(roundID: original.id, documentID: oldDocument, criteria: profile)
+        for _ in 0..<500 {
+            if !revisiting.busy { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(HistoryFixture.excerpts.last == initialPages && HistoryFixture.requests.count == 13)
+        precondition(revisiting.rounds[1].excludedTermCount == 0)
+        let restoredReview = launch()
+        restoredReview.open(pdfA, scope: scope)
+        await restoredReview.prepareIndex()
+        precondition(restoredReview.rounds.count == 2 && restoredReview.rounds[0].id == original.id)
+        let second = restoredReview.rounds[1]
+        precondition(second.reselectedFrom == original.id && second.criteria == profile && second.usage?.totalTokens == 210)
+        precondition(restoredReview.progress?.completed == 12 && restoredReview.progress?.next?.sourceIDs == pending)
+        restoredReview.open(revised, scope: scope)
+        await restoredReview.prepareIndex()
+        precondition(restoredReview.replayBatch(for: original) == nil)
+        restoredReview.reselect(roundID: original.id, documentID: oldDocument, criteria: profile)
+        restoredReview.reselect(roundID: original.id, documentID: restoredReview.documentID, criteria: profile)
+        precondition(!restoredReview.busy && keyReads == 13 && HistoryFixture.requests.count == 13)
         print("Vocabulary history checks passed.")
     }
 

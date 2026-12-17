@@ -96,6 +96,27 @@ struct VocabularyIndex {
         return VocabularyIndex(paragraphs: paragraphs, skippedPages: skipped, legacy: oldIDs)
     }
 
+    /// Reconstruct only the exact sentence fingerprints previously submitted. If
+    /// the draft changed, never silently send neighboring or replacement prose.
+    func replay(sourceIDs: [String], pages: [Int]) -> Batch? {
+        let requested = Set(sourceIDs)
+        guard !requested.isEmpty, requested.count == sourceIDs.count, (1...12).contains(pages.count) else { return nil }
+        var remaining = requested
+        var batch = Batch(retry: false)
+        for paragraph in paragraphs where pages.contains(paragraph.page) {
+            let page = paragraph.page
+            for piece in paragraph.pieces where remaining.remove(piece.id) != nil {
+                let separator = batch.pages[page] == nil ? "" : "\n"
+                batch.characterCount += separator.count + piece.text.count
+                guard batch.characterCount <= VocabularyExtraction.characterLimit else { return nil }
+                batch.pages[page, default: ""] += separator + piece.text
+                batch.sourceIDs.append(piece.id)
+            }
+        }
+        guard batch.sourceIDs == sourceIDs, batch.pages.keys.sorted() == pages else { return nil }
+        return batch
+    }
+
     func progress(covered: Set<String>, truncated: [[String]], includeLegacy: Bool,
                   characterLimit: Int = VocabularyExtraction.characterLimit) -> Progress {
         let done = includeLegacy ? covered.union(legacy) : covered

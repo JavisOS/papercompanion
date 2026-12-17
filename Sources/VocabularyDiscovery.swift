@@ -155,7 +155,7 @@ final class VocabularyDiscovery: ObservableObject {
         guard let index else { return }
         var covered = Set<String>()
         var truncated: [[String]] = []
-        for round in rounds where !round.selection {
+        for round in rounds where !round.selection && round.reselectedFrom == nil {
             guard let ids = round.sourceIDs else { continue }
             if round.truncated { truncated.append(ids) }
             else { covered.formUnion(ids) }
@@ -205,7 +205,7 @@ final class VocabularyDiscovery: ObservableObject {
         busy = false
     }
 
-    func identify(selectionOnly: Bool) {
+    func identify(selectionOnly: Bool, criteria: VocabularyCriteria = VocabularyCriteria()) {
         guard !busy, !historyUnavailable, !needsSave, let document else { return }
         if !selectionOnly, progress == nil {
             busy = true
@@ -214,15 +214,28 @@ final class VocabularyDiscovery: ObservableObject {
                 guard let self, !Task.isCancelled, self.document === document else { return }
                 busy = false
                 request = nil
-                if progress != nil { submit(document, selectionOnly: false) }
+                if progress != nil { submit(document, selectionOnly: false, criteria: criteria) }
             }
         } else {
-            submit(document, selectionOnly: selectionOnly)
+            submit(document, selectionOnly: selectionOnly, criteria: criteria)
         }
     }
 
-    private func submit(_ document: PDFDocument, selectionOnly: Bool) {
-        let batch = selectionOnly ? nil : progress?.next
+    func replayBatch(for round: VocabularyRound) -> VocabularyIndex.Batch? {
+        guard !round.selection, let ids = round.sourceIDs, let pages = round.sourcePages else { return nil }
+        return index?.replay(sourceIDs: ids, pages: pages)
+    }
+
+    func reselect(roundID: UUID, documentID: UUID, criteria: VocabularyCriteria) {
+        guard self.documentID == documentID, !busy, !historyUnavailable, !needsSave, let document,
+              let original = rounds.first(where: { $0.id == roundID }),
+              let batch = replayBatch(for: original) else { return }
+        submit(document, selectionOnly: false, criteria: criteria, replay: batch, originalID: roundID)
+    }
+
+    private func submit(_ document: PDFDocument, selectionOnly: Bool, criteria: VocabularyCriteria,
+                        replay: VocabularyIndex.Batch? = nil, originalID: UUID? = nil) {
+        let batch = selectionOnly ? nil : (replay ?? progress?.next)
         // Check at the request boundary as well as in the UI, before reading the key.
         guard selectionOnly || batch != nil else { return }
         errorMessage = nil
@@ -237,13 +250,14 @@ final class VocabularyDiscovery: ObservableObject {
             errorMessage = error.localizedDescription
             return
         }
-        let exclusions = selectionOnly ? [] : terms.map(\.term)
+        let exclusions = selectionOnly || replay != nil ? [] : terms.map(\.term)
         busy = true
         request = Task { [weak self, api] in
             do {
                 try Task.checkCancellation()
                 let result = try await VocabularyExtraction.discover(
-                    pages: pages, configuration: config, key: key, api: api, selection: selectionOnly, excluding: exclusions
+                    pages: pages, configuration: config, key: key, api: api, selection: selectionOnly,
+                    excluding: exclusions, criteria: criteria
                 )
                 try Task.checkCancellation()
                 guard let self, self.document === document else { return }
@@ -251,7 +265,8 @@ final class VocabularyDiscovery: ObservableObject {
                 let item = VocabularyRound(id: UUID(), date: Date(), selection: selectionOnly,
                                            truncated: result.truncated, words: result.words,
                                            usage: result.usage, excludedTermCount: result.excludedTermCount,
-                                           sourceIDs: batch?.sourceIDs, sourcePages: pages.keys.sorted())
+                                           sourceIDs: batch?.sourceIDs, sourcePages: pages.keys.sorted(),
+                                           criteria: selectionOnly ? nil : criteria, reselectedFrom: originalID)
                 display(rounds + [item])
                 saveHistory()
             } catch {
@@ -259,7 +274,9 @@ final class VocabularyDiscovery: ObservableObject {
                 if let failure = error as? PaperAPI.BatchFailure {
                     // Only re-plan locally. A timed-out request may already have been billed.
                     let advice: String
-                    if let batch, let smaller = Self.batchLimits.first(where: { $0 < batch.characterCount }) {
+                    if replay != nil {
+                        advice = "重选会发送原批次。可以改选一小段查词。"
+                    } else if let batch, let smaller = Self.batchLimits.first(where: { $0 < batch.characterCount }) {
                         batchLimit = smaller
                         updateProgress()
                         advice = "已缩小下一批，点击识别按钮再试。"

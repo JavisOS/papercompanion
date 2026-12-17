@@ -759,6 +759,13 @@ private struct LatexSourceEditor: NSViewRepresentable {
             if !parent.isActive, editor.window?.firstResponder === editor {
                 editor.window?.makeFirstResponder(nil)
             }
+            // SwiftUI opacity alone leaves AppKit's I-beam cursor rectangles
+            // underneath the vocabulary and translation panels. Keep the text
+            // storage, selection and undo manager mounted, but hide the native view.
+            if editor.isHidden == parent.isActive {
+                editor.isHidden = !parent.isActive
+                editor.window?.invalidateCursorRects(for: editor)
+            }
             editor.isEditable = parent.isActive
             guard parent.isActive else { return }
             parent.connection.editor = editor

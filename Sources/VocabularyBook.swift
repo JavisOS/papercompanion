@@ -6,6 +6,11 @@ struct VocabularyTerm: Codable, Equatable, Sendable {
     let meaning: String
     let example: String
     let page: Int
+    var use: String?
+    var abbreviation: String?
+
+    var isSingleWord: Bool { !term.contains(where: \.isWhitespace) }
+    var displayTerm: String { abbreviation.map { "\(term) (\($0))" } ?? term }
 }
 
 struct VocabularyEntry: Codable, Identifiable, Equatable, Sendable {
