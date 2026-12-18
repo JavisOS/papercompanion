@@ -39,6 +39,7 @@ final class WritingWorkspaceModel: ObservableObject {
     @Published private(set) var status = ""
     @Published private(set) var buildLog = ""
     @Published private(set) var isBuilding = false
+    @Published private(set) var isImporting = false
     @Published private(set) var hasUnsavedChanges = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var sourceJump: SourceJump?
@@ -52,6 +53,9 @@ final class WritingWorkspaceModel: ObservableObject {
     private let history: WritingHistoryStore
     private var scheduledHistory: Task<Void, Never>?
     private var buffers: [URL: SourceBuffer] = [:]
+    private var sourceStamps: [URL: ProjectFileStamp] = [:]
+    private var forceBuild = false
+    private var retryingExternalChange = false
     private var session = UUID()
     private var revision = 0
     private var compiledRevision: Int?
@@ -98,6 +102,47 @@ final class WritingWorkspaceModel: ObservableObject {
         guard let projectFolder else { return }
         projectTree = WritingProjectItem.contents(of: projectFolder)
         sourceFiles = projectTree.flatMap(\.editableFiles)
+    }
+
+    func prepareImport(_ files: [URL], into folder: URL) throws -> WritingImport {
+        guard let projectFolder, !isImporting else { throw WorkspaceError("请等当前导入结束后再试。") }
+        guard !hasUnsavedChanges else { throw WorkspaceError("请先处理未保存的源码，避免覆盖工作区中的修改。") }
+        return try WritingImport(files: files, destination: folder, project: projectFolder, session: session)
+    }
+
+    func importFiles(_ plan: WritingImport, replacing: Bool = false) async throws {
+        guard !isImporting, let projectFolder, plan.session == session, !hasUnsavedChanges,
+              replacing || plan.replacements.isEmpty else {
+            throw WorkspaceError("请核对当前项目、保存状态和同名文件后再导入。")
+        }
+        isImporting = true
+        defer { isImporting = false }
+        let staged = try await Task.detached(priority: .userInitiated) { try plan.stage() }.value
+        do {
+            try Task.checkCancellation()
+            guard plan.session == session, !hasUnsavedChanges else {
+                throw WorkspaceError("项目已切换或有未保存的修改，已取消导入。")
+            }
+            let sources = plan.replacements.filter(WritingProjectItem.supportsEditing)
+            if !sources.isEmpty {
+                guard recordHistory(reason: .manual, label: "替换文件前"),
+                      let checkpoint = historyVersions.first else {
+                    throw WorkspaceError(historyError ?? "无法备份当前源码，已取消替换。")
+                }
+                let saved = try history.snapshot(for: projectFolder, version: checkpoint.id)
+                for file in sources {
+                    guard let before = saved[sourceDisplayName(for: file)], try Data(contentsOf: file) == before else {
+                        throw WorkspaceError("「\(file.lastPathComponent)」未能备份，已取消替换。")
+                    }
+                }
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: staged)
+            throw error
+        }
+        try plan.install(from: staged)
+        refreshProjectTree()
+        if reconcileSources(imported: true) == true { buildNow() }
     }
 
     private func pickMainFile(in folder: URL, initial: Bool) {
@@ -162,7 +207,7 @@ final class WritingWorkspaceModel: ObservableObject {
             return false
         }
         if file == mainFile, projectFolder == folder {
-            refreshProjectTree()
+            refreshFromDisk(refreshTree: true)
             return true
         }
 
@@ -184,6 +229,7 @@ final class WritingWorkspaceModel: ObservableObject {
             isBuilding = false
             toolchain = tools
             if changedProject { buffers.removeAll() }
+            forceBuild = false
             buffers[file] = buffer
             projectFolder = folder
             mainFile = file
@@ -192,6 +238,7 @@ final class WritingWorkspaceModel: ObservableObject {
                 sourceText = buffer.text
             }
             refreshProjectTree()
+            if changedProject { sourceStamps = currentStamps() }
             document = nil
             sourceJump = nil
             pdfJump = nil
@@ -229,6 +276,7 @@ final class WritingWorkspaceModel: ObservableObject {
     }
 
     func selectSource(_ file: URL) {
+        refreshFromDisk()
         activeJump?.cancel()
         clearWritingTarget()
         sourceJump = nil
@@ -308,6 +356,57 @@ final class WritingWorkspaceModel: ObservableObject {
     func buildNow() {
         scheduledBuild?.cancel()
         startBuild()
+    }
+
+    // Track inode and change time as well as mtime. Don't reread an entire
+    // project on every caret move, or treat our own atomic saves as imports.
+    private func currentStamps() -> [URL: ProjectFileStamp] {
+        var stamps: [URL: ProjectFileStamp] = [:]
+        for file in Set(sourceFiles).union(buffers.keys) {
+            stamps[file] = try? ProjectFileStamp.read(file)
+        }
+        return stamps
+    }
+
+    func refreshFromDisk(refreshTree: Bool = false) {
+        guard projectFolder != nil else { return }
+        if refreshTree { refreshProjectTree() }
+        if reconcileSources() == true { buildNow() }
+    }
+
+    // nil means a conflict. Never replace an unsaved draft, even on a manual build.
+    private func reconcileSources(imported: Bool = false) -> Bool? {
+        guard !hasUnsavedChanges else { return nil }
+        let current = currentStamps()
+        guard imported || current != sourceStamps else { return false }
+        activeJump?.cancel()
+        sourceJump = nil
+        pdfJump = nil
+        clearWritingTarget()
+        revision += 1
+        forceBuild = true
+        do {
+            // An inactive editor is loaded on demand. Keep the current editor
+            // and its saved-data baseline in sync before accepting new SyncTeX.
+            for file in Array(buffers.keys) where current[file] != sourceStamps[file] {
+                if file == selectedFile {
+                    guard current[file] != nil, try checkedSource(file) == file else {
+                        throw WorkspaceError("无法读取 \(file.lastPathComponent)，请检查文件是否被移走或替换成了链接。")
+                    }
+                    let buffer = try SourceBuffer(file: file)
+                    buffers[file] = buffer
+                    sourceText = buffer.text
+                } else {
+                    buffers[file] = nil
+                }
+            }
+            sourceStamps = current
+            scheduleHistory()
+            return true
+        } catch {
+            report(error.localizedDescription, status: "无法同步项目文件")
+            return nil
+        }
     }
 
     func refreshHistory() {
@@ -533,12 +632,10 @@ final class WritingWorkspaceModel: ObservableObject {
                     guard self.isCurrentJump(currentSession, currentRevision, build) else { return }
                     sameFile = last?.file == file
                 }
-                if let existing = self.buffers[file], !existing.matchesSavedData(try Data(contentsOf: file)) {
-                    throw WorkspaceError("源码已在别处修改。请重新载入并编译后再定位。")
-                }
+                guard self.isSynchronized(file) else { return }
                 // An unopened subfile has no buffer to compare. A changed
                 // citation key can look the same as the old rendered number.
-                if selectedText != nil,
+                if selectedText != nil, self.sourceStamps[file] == nil,
                    let modified = try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date,
                    modified > build.startedAt {
                     throw WorkspaceError("源码在本次编译后有变化。请重新编译 PDF 后再选择。")
@@ -568,7 +665,7 @@ final class WritingWorkspaceModel: ObservableObject {
     }
 
     func jumpFromSource(line: Int, column: Int) {
-        guard let file = selectedFile, let (tools, build) = syncContext() else { return }
+        guard let file = selectedFile, let (tools, build) = syncContext(), isSynchronized(file) else { return }
         activeJump?.cancel()
         let currentSession = session
         let currentRevision = revision
@@ -577,7 +674,8 @@ final class WritingWorkspaceModel: ObservableObject {
         activeJump = Task { [weak self] in
             do {
                 let result = try await tools.forward(location, in: build, sourceText: currentSource)
-                guard let self, self.isCurrentJump(currentSession, currentRevision, build) else { return }
+                guard let self, self.isCurrentJump(currentSession, currentRevision, build),
+                      self.isSynchronized(file) else { return }
                 guard let result, result.page > 0, result.page <= self.document?.pageCount ?? 0,
                       result.x.isFinite, result.y.isFinite else {
                     self.status = "这一行没有可同步的 PDF 位置。"
@@ -592,6 +690,15 @@ final class WritingWorkspaceModel: ObservableObject {
                 self.report(error.localizedDescription, status: "无法定位 PDF")
             }
         }
+    }
+
+    private func isSynchronized(_ file: URL) -> Bool {
+        if let stamp = sourceStamps[file], stamp != (try? ProjectFileStamp.read(file)) {
+            refreshFromDisk()
+            if isBuilding { writingHint = "源码已更新，编译完成后请重新选择。" }
+            return false
+        }
+        return true
     }
 
     private func checkedSource(_ file: URL) throws -> URL {
@@ -633,6 +740,7 @@ final class WritingWorkspaceModel: ObservableObject {
                 }
                 try buffer.write(to: file)
                 buffers[file] = buffer
+                sourceStamps[file] = try? ProjectFileStamp.read(file)
             }
             hasUnsavedChanges = false
             if !dirtyFiles.isEmpty { scheduleHistory() }
@@ -659,8 +767,8 @@ final class WritingWorkspaceModel: ObservableObject {
         }
     }
 
-    private func startBuild() {
-        guard let toolchain, saveSources() else { return }
+    private func startBuild(retrying: Bool = false) {
+        guard let toolchain, saveSources(), reconcileSources() != nil else { return }
         if isBuilding {
             buildQueued = true
             return
@@ -674,14 +782,17 @@ final class WritingWorkspaceModel: ObservableObject {
             return
         }
         isBuilding = true
+        retryingExternalChange = retrying
         errorMessage = nil
         status = "正在编译…"
         let currentSession = session
         let currentRevision = revision
         let requestedEngine = engine
+        let force = forceBuild
+        forceBuild = false
         activeBuild = Task { [weak self] in
             do {
-                let build = try await toolchain.compile(engine: requestedEngine)
+                let build = try await toolchain.compile(engine: requestedEngine, force: force)
                 try Task.checkCancellation()
                 self?.finishBuild(.success(build), for: currentSession, revision: currentRevision)
             } catch {
@@ -695,6 +806,18 @@ final class WritingWorkspaceModel: ObservableObject {
         isBuilding = false
         activeBuild = nil
         if finishedRevision == revision && !hasUnsavedChanges {
+            // Changes during compilation invalidate both outputs, even when
+            // latexmk succeeded. Never expose a PDF paired with another source.
+            guard let changed = reconcileSources() else { return }
+            if changed {
+                // A TeX generator can rewrite its own inputs on every run.
+                if retryingExternalChange && !buildQueued {
+                    report("编译期间源码仍在变化。请等文件保存完成后再点「编译 PDF」。", status: "等待源码稳定")
+                } else {
+                    startBuild(retrying: true)
+                }
+                return
+            }
             do {
                 let build = try result.get()
                 guard let preview = PDFDocument(data: build.pdfData), preview.pageCount > 0, !preview.isLocked else {
@@ -704,6 +827,8 @@ final class WritingWorkspaceModel: ObservableObject {
                 compiledRevision = finishedRevision
                 document = preview
                 pdfJump = nil
+                errorMessage = nil
+                writingHint = nil
                 buildLog = build.log
                 status = "PDF 已更新"
             } catch {
@@ -892,7 +1017,7 @@ private struct SourceBuffer {
     }
 }
 
-private struct WorkspaceError: LocalizedError {
+struct WorkspaceError: LocalizedError {
     let message: String
     init(_ message: String) { self.message = message }
     var errorDescription: String? { message }

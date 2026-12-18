@@ -16,7 +16,8 @@ PAPERCOMPANION_QA_NO_TEX=1 check setup -DQA Sources/{LatexToolchain,ForwardSyncR
 PAPERCOMPANION_QA_NO_TEX=1 check installer -DQA Sources/{LatexInstaller,LatexToolchain,ForwardSyncRefinement}.swift
 check passage Sources/WritingPassage.swift
 check sentence Sources/WritingSentence.swift
-check workspace Sources/{WritingWorkspaceModel,WritingReplacement,WritingPassage,WritingHistory,WritingProjectItem,LatexToolchain,ForwardSyncRefinement}.swift
+workspace=(Sources/{WritingWorkspaceModel,WritingReplacement,WritingPassage,WritingHistory,WritingProjectItem,WritingImport,LatexToolchain,ForwardSyncRefinement}.swift)
+check workspace "${workspace[@]}"
 reader=(Sources/{ReaderModel,PaperData,PaperAPI,PaperFileWatcher,PaperAnnotations,ReadingPosition,ExplanationData,ExplanationModel,ExplanationPaperSearch,ExplanationWebAPI,PDFEquation,PDFSelectionLayout,PDFWordSpacing,ProtectedProse,VocabularyBook,VocabularyCriteria,VocabularyDiscovery,VocabularyExtraction,VocabularyHistory,VocabularyLegacy,VocabularySampling}.swift)
 check english "${reader[@]}"
-check session "${reader[@]}" Sources/PaperSession.swift Sources/{WritingWorkspaceModel,WritingReplacement,WritingPassage,WritingHistory,WritingProjectItem,LatexToolchain,ForwardSyncRefinement}.swift
+check session "${reader[@]}" Sources/PaperSession.swift "${workspace[@]}"

@@ -14,6 +14,10 @@ struct WritingWorkspaceView: View {
     @AppStorage("writingShowsBuildFiles") private var showBuildFiles = false
     private var pane: WritingPane { model.pane }
     @ViewState private var expandedFolders: Set<URL> = []
+    @ViewState private var importPlan: WritingImport?
+    @ViewState private var importError: String?
+    @ViewState private var dropFolder: URL?
+    @ViewState private var dropRows: [URL: CGRect] = [:]
     @ViewState private var settingsVisible = false
     @ViewState private var historyVisible = false
     @ViewState private var showLog = false
@@ -111,6 +115,7 @@ struct WritingWorkspaceView: View {
         .onChange(of: model.engine, initial: true) { _, engine in setup.refresh(for: engine) }
         .onChange(of: model.buildLog) { _, _ in checkInstallation() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshFromDisk(refreshTree: true)
             checkInstallation()
         }
         .task(id: setup.phase == .waiting) {
@@ -121,6 +126,8 @@ struct WritingWorkspaceView: View {
         }
         .onChange(of: model.projectFolder, initial: true) { _, _ in
             expandedFolders = []
+            importPlan = nil
+            dropFolder = nil
             revealSelectedFile()
             showLog = false
         }
@@ -289,38 +296,64 @@ struct WritingWorkspaceView: View {
     private var projectSidebar: some View {
         VStack(spacing: 0) {
             paneHeader {
-                Label("项目文件", systemImage: "folder")
-                Spacer()
+                Text("项目文件").lineLimit(1)
+                Spacer(minLength: 0)
+                if model.isImporting {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button("添加项目文件…", systemImage: "plus") { chooseProjectFiles() }
+                        .buttonStyle(.borderless).labelStyle(.iconOnly)
+                        .help("复制文件到项目根目录，也可以从访达拖到下方文件夹")
+                        .disabled(model.projectFolder == nil || importPlan != nil)
+                }
                 Button("显示编译辅助文件", systemImage: showBuildFiles ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill") {
                     showBuildFiles.toggle()
                 }
                 .buttonStyle(.borderless).labelStyle(.iconOnly)
                 .help(showBuildFiles ? "隐藏编译辅助文件" : "显示编译辅助文件")
                 .accessibilityValue(showBuildFiles ? "已显示" : "已隐藏")
-                Button("刷新项目文件", systemImage: "arrow.clockwise") { model.refreshProjectTree() }
+                Button("刷新项目文件", systemImage: "arrow.clockwise") { model.refreshFromDisk(refreshTree: true) }
                     .buttonStyle(.borderless)
                     .labelStyle(.iconOnly)
-                    .help("刷新项目文件")
+                    .help("刷新文件列表，同步外部修改并重新编译")
                     .disabled(model.projectFolder == nil)
             }
-            List {
-                ForEach(showBuildFiles ? model.projectTree : model.projectTree.filter { !$0.isBuildFile }) { item in
-                    ProjectFileRow(
-                        item: item,
-                        selected: model.selectedFile,
-                        main: model.mainFile,
-                        showBuildFiles: showBuildFiles,
-                        expandedFolders: $expandedFolders,
-                        open: { file in
-                            model.selectSource(file)
-                            if model.selectedFile == file && pane != .writing { model.pane = .source }
-                        },
-                        setMain: { file in model.setMainFile(file) }
-                    )
-                }
+            if let plan = importPlan {
+                replacementPrompt(plan)
             }
-            .listStyle(.sidebar)
-            .scrollContentBackground(.hidden)
+            if let importError {
+                HStack(alignment: .top) {
+                    Text(importError).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button("关闭", systemImage: "xmark.circle.fill") { self.importError = nil }
+                        .labelStyle(.iconOnly).buttonStyle(.borderless)
+                }
+                .padding(10)
+                .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                .padding(6)
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    ForEach(showBuildFiles ? model.projectTree : model.projectTree.filter { !$0.isBuildFile }) { item in
+                        ProjectFileRow(
+                            item: item,
+                            selected: model.selectedFile,
+                            main: model.mainFile,
+                            showBuildFiles: showBuildFiles,
+                            expandedFolders: $expandedFolders,
+                            dropFolder: dropFolder,
+                            open: { file in
+                                model.selectSource(file)
+                                if model.selectedFile == file && pane != .writing { model.pane = .source }
+                            },
+                            setMain: { file in model.setMainFile(file) }
+                        )
+                    }
+                }
+                .padding(6)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onPreferenceChange(ProjectRowFrames.self) { dropRows = $0 }
             HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("编译主文件").font(.system(size: 10)).foregroundStyle(.secondary)
@@ -342,6 +375,112 @@ struct WritingWorkspaceView: View {
             .padding(8)
         }
         .background(.thinMaterial)
+        .coordinateSpace(name: "projectSidebar")
+        .contentShape(Rectangle())
+        .onDrop(of: [.fileURL], delegate: ProjectDrop(root: importPlan == nil && !model.isImporting ? model.projectFolder : nil, frames: dropRows,
+                                                      target: $dropFolder, receive: receiveProjectFiles))
+        .overlay {
+            if let dropFolder {
+                RoundedRectangle(cornerRadius: 12).strokeBorder(Color.accentColor, lineWidth: 2)
+                    .overlay(alignment: .bottom) {
+                        Label("复制到 \(dropFolder.lastPathComponent)", systemImage: "doc.on.doc")
+                            .lineLimit(1).truncationMode(.middle).padding(9)
+                            .background(.regularMaterial, in: Capsule()).padding(10)
+                    }
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private func replacementPrompt(_ plan: WritingImport) -> some View {
+        let names = plan.replacements
+        return VStack(alignment: .leading, spacing: 8) {
+            Label("替换同名文件？", systemImage: "doc.on.doc")
+                .font(.headline)
+            Text("复制到「\(model.sourceDisplayName(for: plan.directory))」")
+                .font(.callout).lineLimit(2).truncationMode(.middle).help(plan.directory.path)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(names, id: \.self) { file in
+                        Text(verbatim: file.lastPathComponent)
+                            .font(.callout.monospaced()).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(height: min(88, CGFloat(names.count) * 22 + 12))
+            if plan.entries.count > names.count {
+                Text("同时新增 \(plan.entries.count - names.count) 个文件。")
+            }
+            Text("替换前会保存源码版本。图片、PDF 等附件不会备份。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer(minLength: 0)
+                Button("取消") { importPlan = nil }
+                Button("替换", role: .destructive) {
+                    importPlan = nil
+                    install(plan, replacing: true)
+                }
+                .buttonStyle(.borderedProminent).tint(.red)
+            }
+            .controlSize(.small)
+        }
+        .padding(10)
+        .paperGlass(cornerRadius: 12)
+        .padding(6)
+    }
+
+    private func chooseProjectFiles() {
+        guard let root = model.projectFolder, let window = NSApp.keyWindow else { return }
+        let picker = NSOpenPanel()
+        picker.canChooseDirectories = false
+        picker.allowsMultipleSelection = true
+        picker.prompt = "添加到项目"
+        picker.message = "复制到「\(root.lastPathComponent)」。同名文件会先询问。"
+        picker.beginSheetModal(for: window) { result in
+            if result == .OK { prepareImport(picker.urls, into: root) }
+        }
+    }
+
+    private func receiveProjectFiles(_ providers: [NSItemProvider], into directory: URL) {
+        var files: [URL] = []
+        var remaining = providers.count
+        for provider in providers {
+            provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
+                Task { @MainActor in
+                    if let data, let file = URL(dataRepresentation: data, relativeTo: nil), file.isFileURL {
+                        files.append(file)
+                    }
+                    remaining -= 1
+                    guard remaining == 0 else { return }
+                    guard files.count == providers.count else {
+                        importError = "无法读取拖入的文件。请从访达重新拖入，或点击「+」选择文件。"
+                        return
+                    }
+                    prepareImport(files, into: directory)
+                }
+            }
+        }
+    }
+
+    private func prepareImport(_ files: [URL], into folder: URL) {
+        guard importPlan == nil else { return }
+        importError = nil
+        do {
+            let plan = try model.prepareImport(files, into: folder)
+            if plan.replacements.isEmpty { install(plan) }
+            else { importPlan = plan }
+        } catch { importError = error.localizedDescription }
+    }
+
+    private func install(_ plan: WritingImport, replacing: Bool = false) {
+        Task { @MainActor in
+            do {
+                try await model.importFiles(plan, replacing: replacing)
+                if plan.directory != model.projectFolder { expandedFolders.insert(plan.directory) }
+            } catch { importError = error.localizedDescription }
+        }
     }
 
     private var sourcePane: some View {
@@ -466,12 +605,49 @@ private struct WritingSaveShortcut: NSViewRepresentable {
     }
 }
 
+private struct ProjectRowFrames: PreferenceKey {
+    static let defaultValue: [URL: CGRect] = [:]
+    static func reduce(value: inout [URL: CGRect], nextValue: () -> [URL: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, last in last })
+    }
+}
+
+// A single destination covers the rows and the empty space below them.
+private struct ProjectDrop: DropDelegate {
+    let root: URL?
+    let frames: [URL: CGRect]
+    @Binding var target: URL?
+    let receive: ([NSItemProvider], URL) -> Void
+
+    private func folder(at point: CGPoint) -> URL? {
+        guard root != nil else { return nil }
+        guard let row = frames.first(where: { $0.value.minY <= point.y && point.y < $0.value.maxY })?.key else { return root }
+        return row.hasDirectoryPath ? row : row.deletingLastPathComponent()
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        target = folder(at: info.location)
+        return DropProposal(operation: target == nil ? .forbidden : .copy)
+    }
+
+    func dropExited(info: DropInfo) { target = nil }
+
+    func performDrop(info: DropInfo) -> Bool {
+        target = nil
+        let providers = info.itemProviders(for: [.fileURL])
+        guard let folder = folder(at: info.location), !providers.isEmpty else { return false }
+        receive(providers, folder)
+        return true
+    }
+}
+
 private struct ProjectFileRow: View {
     let item: WritingProjectItem
     let selected: URL?
     let main: URL?
     let showBuildFiles: Bool
     @Binding var expandedFolders: Set<URL>
+    let dropFolder: URL?
     let open: (URL) -> Void
     let setMain: (URL) -> Void
 
@@ -483,15 +659,20 @@ private struct ProjectFileRow: View {
             )) {
                 ForEach(showBuildFiles ? children : children.filter { !$0.isBuildFile }) { child in
                     ProjectFileRow(item: child, selected: selected, main: main, showBuildFiles: showBuildFiles, expandedFolders: $expandedFolders,
-                                   open: open, setMain: setMain)
+                                   dropFolder: dropFolder, open: open, setMain: setMain)
+                        .padding(.leading, 16)
                 }
             } label: {
                 Label(item.name, systemImage: "folder").lineLimit(1)
+                    .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .background(dropFolder == item.url ? Color.accentColor.opacity(0.19) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                    .background(rowFrame)
             }
         } else if item.isEditable {
             Button { open(item.url) } label: { fileLabel(icon: "doc.text") }
                 .buttonStyle(.plain)
-                .listRowBackground(RoundedRectangle(cornerRadius: 9).fill(selected == item.url ? Color.accentColor.opacity(0.15) : .clear))
+                .background(selected == item.url ? Color.accentColor.opacity(0.15) : .clear, in: RoundedRectangle(cornerRadius: 8))
                 .accessibilityAddTraits(selected == item.url ? .isSelected : [])
                 .contextMenu {
                     if item.url.pathExtension.lowercased() == "tex" && item.url != main {
@@ -508,15 +689,25 @@ private struct ProjectFileRow: View {
         }
     }
 
+    private var rowFrame: some View {
+        GeometryReader { proxy in
+            Color.clear.preference(key: ProjectRowFrames.self, value: [item.url: proxy.frame(in: .named("projectSidebar"))])
+        }
+    }
+
     private func fileLabel(icon: String) -> some View {
         HStack(spacing: 5) {
             Label(item.name, systemImage: icon).lineLimit(1).truncationMode(.middle)
+                .labelStyle(.titleAndIcon)
             Spacer(minLength: 0)
             if item.url == main {
                 Text("主文件").font(.caption2).foregroundStyle(.secondary).fixedSize()
             }
         }
+        .padding(.horizontal, 6)
+        .frame(minHeight: 30)
         .contentShape(Rectangle())
+        .background(rowFrame)
         .help(item.name)
     }
 }
@@ -774,7 +965,8 @@ private struct LatexSourceEditor: NSViewRepresentable {
             applyingUpdate = true
             defer { applyingUpdate = false }
             if activeFile != parent.file || editor.string != parent.text {
-                let saved = activeFile == nil ? parent.viewport.position(for: parent.file) : nil
+                let saved = activeFile == parent.file ? EditorPosition(editor)
+                    : (activeFile == nil ? parent.viewport.position(for: parent.file) : nil)
                 activeFile = parent.file
                 parent.viewport.attachEditor(editor, file: parent.file)
                 editor.undoManager?.removeAllActions(withTarget: editor)

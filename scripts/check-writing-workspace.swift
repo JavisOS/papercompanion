@@ -139,10 +139,14 @@ struct CheckWritingWorkspace {
         let preserved = try String(contentsOf: intro, encoding: .utf8)
         precondition(preserved == external)
         model.jumpFromPDF(pageNumber: 1, x: start.x, y: start.y, selectedText: pdf.string, end: end)
-        try await wait { model.errorMessage != nil }
-        precondition(model.writingTarget == nil && model.sourceText == source)
+        try await wait { model.sourceText == external && !model.isBuilding }
+        precondition(model.writingTarget == nil && model.errorMessage == nil)
+        try await jump(start, selected: pdf.string!, end: end)
+        precondition(model.writingTarget?.original == passage)
 
         try source.write(to: intro, atomically: true, encoding: .utf8)
+        model.refreshFromDisk(refreshTree: true)
+        try await wait { !model.isBuilding }
         model.selectForWriting(file: intro, range: expected)
         model.editSource(source + "New evidence.\n\n")
         precondition(model.writingTarget == nil && !model.hasUnsavedChanges)
@@ -164,9 +168,90 @@ struct CheckWritingWorkspace {
         model.selectSource(results)
         model.selectSource(main)
         try await wait { !model.isBuilding }
-        model.jumpFromPDF(pageNumber: 2, x: next.x, y: next.y, selectedText: other)
-        try await wait { model.errorMessage != nil || model.writingTarget != nil }
-        precondition(model.errorMessage != nil && model.writingTarget == nil)
+        try await jump(next, selected: other.trimmingCharacters(in: .whitespacesAndNewlines))
+        precondition(model.sourceText == changedSibling && model.writingTarget != nil)
+
+        // A Finder replacement can have the exact same timestamp and size.
+        let stamp = try manager.attributesOfItem(atPath: results.path)[.modificationDate] as! Date
+        let revisedResults = changedSibling.replacingOccurrences(of: "support", with: "confirm")
+        try revisedResults.write(to: results, atomically: true, encoding: .utf8)
+        try manager.setAttributes([.modificationDate: stamp], ofItemAtPath: results.path)
+        model.buildNow()
+        try await wait { !model.isBuilding }
+        precondition(model.sourceText == revisedResults && model.writingTarget == nil)
+        precondition(model.document?.page(at: 1)?.string?.contains("confirm") == true, model.buildLog)
+        try await jump(next, selected: "These results confirm the claim.")
+        precondition(model.writingTarget?.original == "These results confirm the claim.")
+        model.jumpFromSource(line: 1, column: 8)
+        try await wait { model.pdfJump != nil || model.errorMessage != nil }
+        precondition(model.pdfJump?.location.page == 2)
+
+        // A second replacement between build request and delivery must win,
+        // even when the subfile is not the currently displayed editor.
+        model.selectSource(main)
+        model.buildNow()
+        try other.write(to: results, atomically: true, encoding: .utf8)
+        try await wait { !model.isBuilding }
+        precondition(model.document?.page(at: 1)?.string?.contains("support") == true)
+        try await jump(next)
+        precondition(model.sourceText == other)
+
+        let incoming = root.appendingPathComponent("results.tex")
+        let figure = root.appendingPathComponent("figure.dat")
+        let newFigure = chapters.appendingPathComponent("figure.dat")
+        try revisedResults.write(to: incoming, atomically: true, encoding: .utf8)
+        try Data([0, 255, 0]).write(to: figure)
+        let plan = try model.prepareImport([incoming, figure], into: chapters)
+        precondition(plan.replacements == [results])
+        do {
+            try await model.importFiles(plan)
+            preconditionFailure("Unconfirmed overwrite")
+        } catch is WorkspaceError {}
+        precondition(!manager.fileExists(atPath: newFigure.path))
+        try await model.importFiles(plan, replacing: true)
+        try await wait { !model.isBuilding }
+        let backup = try history.snapshot(for: project, version: model.historyVersions.first!.id)
+        precondition(backup["sections/results.tex"] == Data(other.utf8))
+        precondition(manager.contentsEqual(atPath: figure.path, andPath: newFigure.path))
+        precondition(manager.contentsEqual(atPath: incoming.path, andPath: results.path))
+        precondition(model.mainFile == main && model.selectedFile == results && model.sourceText == revisedResults)
+        try await jump(next)
+        precondition(model.selectedFile == results && model.sourceText == revisedResults)
+        let addition = root.appendingPathComponent("extra.tex")
+        try source.write(to: addition, atomically: true, encoding: .utf8)
+        try await model.importFiles(model.prepareImport([addition], into: project))
+        try await wait { !model.isBuilding }
+        precondition(model.sourceFiles.contains(project.appendingPathComponent("extra.tex")))
+        let link = project.appendingPathComponent("linked", isDirectory: true)
+        try manager.createSymbolicLink(at: link, withDestinationURL: root)
+        for (files, target) in [([incoming], root), ([incoming], link), ([results], chapters),
+                                ([project], chapters), ([figure, figure], project)] {
+            do {
+                _ = try model.prepareImport(files, into: target)
+                preconditionFailure("Unsafe or ambiguous destination")
+            } catch is WorkspaceError {}
+        }
+        let stale = try model.prepareImport([incoming], into: chapters)
+        try other.write(to: results, atomically: true, encoding: .utf8)
+        do {
+            try await model.importFiles(stale, replacing: true)
+            preconditionFailure("Changed after confirmation")
+        } catch is WorkspaceError {}
+        let draft = revisedResults + "% Local edit\n"
+        model.editSource(draft)
+        model.refreshFromDisk(refreshTree: true)
+        model.buildNow()
+        precondition(model.hasUnsavedChanges && model.sourceText == draft && !model.isBuilding)
+        let onDisk = try String(contentsOf: results, encoding: .utf8)
+        precondition(onDisk == other)
+        do {
+            _ = try model.prepareImport([incoming], into: chapters)
+            preconditionFailure("Unsaved editor")
+        } catch is WorkspaceError {}
+        model.reloadSelectedSource(discardChanges: true)
+        try await wait { !model.isBuilding }
+        try await jump(next)
+        precondition(model.sourceText == other && !model.hasUnsavedChanges)
         print("Writing workspace checks passed.")
     }
 

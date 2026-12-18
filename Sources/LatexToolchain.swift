@@ -105,7 +105,7 @@ actor LatexToolchain {
         LatexToolSearch.installed.missingTools(for: engine)
     }
 
-    func compile(engine: LatexEngine) async throws -> LatexBuild {
+    func compile(engine: LatexEngine, force: Bool = false) async throws -> LatexBuild {
         let startedAt = Date()
         guard !compiling else { throw LatexToolError.message("上一轮 LaTeX 编译仍在运行。") }
         compiling = true
@@ -122,7 +122,8 @@ actor LatexToolchain {
             try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false)
             workDirectories[engine] = work
         }
-        let arguments = [
+        // Finder copies can retain the original modification time and byte count.
+        let arguments = (force ? ["-g"] : []) + [
             "-norc", engine.latexmkOption, "-cd-", "-recorder", "-interaction=nonstopmode", "-halt-on-error", "-file-line-error",
             "-latexoption=-no-shell-escape", "-latexoption=-synctex=1", "-outdir=" + work.path,
             "./" + mainFile.lastPathComponent
