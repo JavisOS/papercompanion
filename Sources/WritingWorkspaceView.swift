@@ -817,7 +817,7 @@ private struct WritingPDFCanvas: NSViewRepresentable {
                 if enabled, let view {
                     translateSelection(in: view)
                 } else {
-                    translator?.resetSelection()
+                    translator?.leaveTranslationPane()
                 }
             }
         }

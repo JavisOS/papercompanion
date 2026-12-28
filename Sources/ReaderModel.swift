@@ -76,11 +76,9 @@ final class ReaderModel: ObservableObject {
     @Published var panel = ReaderPanel.translation {
         didSet {
             guard panel != oldValue else { return }
-            if panel == .vocabulary {
-                readerTranslation.resetSelection()
-            } else if panel == .explanation {
-                readerTranslation.resetSelection()
-                captureExplanationQuote(pdfView?.currentSelection)
+            if panel == .vocabulary || panel == .explanation {
+                readerTranslation.leaveTranslationPane()
+                if panel == .explanation { captureExplanationQuote(pdfView?.currentSelection) }
             } else if oldValue == .explanation || oldValue == .vocabulary, panel == .translation {
                 _ = readerTranslation.changeSelection(pdfView?.currentSelection)
             }
@@ -1118,26 +1116,32 @@ final class PDFSelectionTranslator: ObservableObject {
 
     @discardableResult
     func changeSelection(_ selection: PDFSelection?) -> Bool {
-        let text = normalizeSelection(selection?.string ?? "")
-        if text == selectionText {
-            if let selection, let pdfSelection {
-                let pages = selection.pages
-                if pages == pdfSelection.pages,
-                   pages.allSatisfy({ selection.bounds(for: $0) == pdfSelection.bounds(for: $0) }) { return false }
-            } else if text.isEmpty {
-                return false
-            }
+        // PDFKit clears its live selection on a plain click. Keep the translation
+        // snapshot (and any in-flight job) until another passage is selected.
+        guard let selection, let raw = selection.string else { return false }
+        let text = normalizeSelection(raw)
+        guard !text.isEmpty else { return false }
+        if text == selectionText, let pdfSelection {
+            let pages = selection.pages
+            if pages == pdfSelection.pages,
+               pages.allSatisfy({ selection.bounds(for: $0) == pdfSelection.bounds(for: $0) }) { return false }
         }
-        updateSelection(text, pdfSelection: selection?.copy() as? PDFSelection)
+        updateSelection(text, pdfSelection: selection.copy() as? PDFSelection)
         return true
     }
 
     @discardableResult
     func setSelectedText(_ source: String) -> Bool {
         let text = normalizeSelection(source)
-        guard selectionText != text || pdfSelection != nil else { return false }
+        guard !text.isEmpty, selectionText != text || pdfSelection != nil else { return false }
         updateSelection(text, pdfSelection: nil)
         return true
+    }
+
+    // Preserve finished results across tab switches without starting work in
+    // a hidden pane. A new document always calls resetSelection directly.
+    func leaveTranslationPane() {
+        if translationBlocks.isEmpty { resetSelection() }
     }
 
     func resetSelection() {

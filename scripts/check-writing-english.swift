@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import PDFKit
 
 private final class WritingKeys: PaperCredentials {
     var authorized = false
@@ -28,7 +29,13 @@ private final class WritingFixture: URLProtocol {
         let messages = payload["messages"] as! [[String: String]]
         let anthropic = url.path == "/v1/messages"
         precondition(payload["tools"] == nil)
-        precondition(messages.last == ["role": "user", "content": Self.chinese])
+        let selection = payload["model"] as? String == "selection"
+        let input = messages.last!["content"]!
+        if selection {
+            precondition(["First sentence.", "Second"].contains(input), input)
+        } else {
+            precondition(messages.last == ["role": "user", "content": Self.chinese])
+        }
         let prompt: String
         if anthropic {
             precondition(request.value(forHTTPHeaderField: "x-api-key") == "fixture")
@@ -40,9 +47,10 @@ private final class WritingFixture: URLProtocol {
             precondition(messages.count == 2 && messages.first?["role"] == "system")
             prompt = messages[0]["content"]!
         }
-        precondition(prompt.contains("academic English") && prompt.contains("plain text"))
+        if !selection { precondition(prompt.contains("academic English") && prompt.contains("plain text")) }
         let model = payload["model"] as! String
-        let output = model == "empty" ? " \n" : " \n" + Self.english + "\n"
+        let output = selection ? (input == "Second" ? "第二" : "第一句。")
+            : model == "empty" ? " \n" : " \n" + Self.english + "\n"
         let response: [String: Any]
         if anthropic {
             response = ["content": [["type": "text", "text": output]],
@@ -122,6 +130,68 @@ struct CheckWritingEnglish {
             }
             precondition(keys.reads == 2, "Authorized session key was not reused")
         }
-        print("Writing API translation checks passed.")
+        try await checkSelection(store: store, api: api)
+        print("Writing API translation and PDF selection retention checks passed.")
+    }
+
+    @MainActor
+    private static func checkSelection(store: PaperStore, api: PaperAPI) async throws {
+        _ = NSApplication.shared
+        let keys = WritingKeys()
+        keys.authorized = true
+        let service = APIConfiguration(provider: .relayOpenAI, baseURL: "https://writing.example.test", model: "selection")
+        try store.savePreferences(ReaderPreferences(mode: .api, api: service, explanationAPI: APIConfiguration()))
+        let reader = ReaderModel(store: store, credentials: keys, api: api)
+        let file = store.directory.appendingPathComponent("example.pdf")
+        var box = CGRect(x: 0, y: 0, width: 480, height: 320)
+        let context = CGContext(file as CFURL, mediaBox: &box, nil)!
+        context.beginPDFPage(nil)
+        let line = NSAttributedString(string: "First sentence. Second sentence.", attributes: [.font: NSFont(name: "Helvetica", size: 16)!])
+        context.textPosition = CGPoint(x: 30, y: 180)
+        CTLineDraw(CTLineCreateWithAttributedString(line), context)
+        context.endPDFPage()
+        context.closePDF()
+        reader.importPaper(file, choice: .temporary)
+        let view = PDFView(frame: box)
+        view.document = reader.current!.document
+        reader.attach(view)
+        let page = view.document!.page(at: 0)!
+        func select(_ text: String) -> PDFSelection {
+            page.selection(for: (page.string! as NSString).range(of: text))!
+        }
+        func wait(_ translator: PDFSelectionTranslator) async throws {
+            for _ in 0..<100 where translator.translating { try await Task.sleep(for: .milliseconds(30)) }
+            precondition(!translator.translating && translator.translationError == nil, translator.translationError ?? "Timed out")
+        }
+        view.currentSelection = select("First sentence.")
+        reader.changeSelection(from: view)
+        try await wait(reader.readerTranslation)
+        precondition(reader.hasPDFSelection && reader.translation == "第一句。")
+        view.clearSelection()
+        reader.changeSelection(from: view)
+        precondition(!reader.hasPDFSelection && reader.translation == "第一句。")
+        reader.panel = .vocabulary
+        reader.panel = .explanation
+        reader.panel = .translation
+        precondition(reader.translation == "第一句。" && !reader.translating)
+        precondition(!reader.readerTranslation.changeSelection(select(" ")))
+        precondition(!reader.readerTranslation.changeSelection(select("First sentence.")))
+        precondition(!reader.translating && reader.translation == "第一句。")
+        view.currentSelection = select("Second")
+        reader.changeSelection(from: view)
+        view.clearSelection()
+        reader.changeSelection(from: view)
+        try await wait(reader.readerTranslation)
+        precondition(!reader.hasPDFSelection && reader.translation == "第二")
+        let writing = reader.writingTranslation
+        precondition(writing.changeSelection(select("First sentence.")))
+        precondition(!writing.changeSelection(nil))
+        try await wait(writing)
+        writing.leaveTranslationPane()
+        precondition(writing.translation == "第一句。" && !writing.changeSelection(nil))
+        reader.importPaper(file, choice: .temporary)
+        precondition(reader.selectionText.isEmpty && reader.translation.isEmpty && writing.translation == "第一句。")
+        writing.resetSelection()
+        precondition(writing.selectionText.isEmpty && writing.translation.isEmpty)
     }
 }
